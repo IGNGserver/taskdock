@@ -1,0 +1,22 @@
+{
+  "name": "@devtodo/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@devtodo/contracts": "workspace:*",
+    "@devtodo/domain": "workspace:*",
+    "@modelcontextprotocol/server": "2.5.0",
+    "zod": "^4.6.7"
+  }
+}

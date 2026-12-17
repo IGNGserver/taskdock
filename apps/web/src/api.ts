@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { uuidv7 } from '@devtodo/contracts';
 import type {
   DeviceDto,
+  McpConnectionDto,
   NoteDto,
   PlacementDto,
   ProjectDto,
@@ -711,6 +712,19 @@ export async function listDevices(): Promise<DeviceSummary[]> {
 
 export function revokeDevice(id: string): Promise<{ ok: true }> {
   return requestV1<{ ok: true }>(`/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function listMcpConnections(): Promise<{
+  items: McpConnectionDto[];
+  endpoint: string;
+}> {
+  return requestV2<{ items: McpConnectionDto[]; endpoint: string }>('/mcp/connections');
+}
+
+export function revokeMcpConnection(id: string): Promise<{ ok: true }> {
+  return requestV2<{ ok: true }>(`/mcp/connections/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 export { isHttpOrigin, normalizeHubOrigin } from './hub-origin.js';

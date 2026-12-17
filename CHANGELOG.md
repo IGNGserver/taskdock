@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0
+
+- 新增 [TaskDock MCP](docs/MCP.md)：通过远程 HTTPS 或本地 stdio 桥接授权 AI 管理任务；复用 TaskDock 的任务同步与幂等写入。可在网页「设置 → MCP 连接」查看和撤销授权。
+- 升级会执行 PostgreSQL 或 MySQL 的 0014 增量迁移。请先备份；生产 MCP 仅支持 HTTPS，不使用 MCP 时可设置 `MCP_ENABLED=false`。
+- 已验证官方 SDK、真实 stdio 进程与 Chromium 任务写入及授权撤销；Gemini 网页版及各具体 harness 的完整登录与调用仍待实测。
+- 更新 Web、API 和构建工具依赖以满足安全审计门禁。
+
 ## 2.0.0-rc.67 · 2026-11-15
 
 - 新增 MySQL 8.4 支持：`DATABASE_URL` 换成 `mysql://` 或使用离散 `MYSQL_*` 即可切换引擎，也可以保留 PostgreSQL 不动；`compose.mysql.yaml` 提供内置 MySQL 部署，`compose.external-db.yaml` 对两种引擎通用。方言差异集中在 `@devtodo/database`（占位符、类型转换、`ILIKE`、保留字 `rank`/`cursor`），存储层仍是同一份实现。

@@ -13,11 +13,14 @@
     "@devtodo/contracts": "workspace:*",
     "@devtodo/database": "workspace:*",
     "@devtodo/domain": "workspace:*",
+    "@devtodo/mcp": "workspace:*",
     "@fastify/cookie": "^11.0.2",
     "@fastify/cors": "^11.1.0",
     "@fastify/helmet": "^13.0.2",
     "@fastify/static": "^10.1.10",
     "@fastify/websocket": "^11.2.0",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.5.0",
     "argon2": "^0.44.0",
     "fastify": "^5.12.8",
     "jose": "^6.0.12",
@@ -26,6 +29,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
     "@types/pg": "^8.15.5"
   }
 }

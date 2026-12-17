@@ -1,5 +1,6 @@
 import type {
   FolderDto,
+  McpConnectionDto,
   PlacementDto,
   TaskStatus,
   TimePointDto,
@@ -33,6 +34,7 @@ import {
   Menu,
   MoreHorizontal,
   Pencil,
+  Plug,
   Plus,
   Search,
   Settings,
@@ -73,12 +75,14 @@ import {
   isNativeClient,
   isNativeMobileClient,
   listDevices,
+  listMcpConnections,
   loadConfiguredHubOrigin,
   normalizeHubOrigin,
   mutationV2,
   quickCaptureV2,
   requestV2,
   revokeDevice,
+  revokeMcpConnection,
   setHubOrigin,
   testHubConnection,
   type DeviceSummary,
@@ -3510,6 +3514,7 @@ function SettingsPage() {
   const [saved, setSaved] = useState('');
   const [error, setError] = useState('');
   const [accountSecurityOpened, setAccountSecurityOpened] = useState(false);
+  const [mcpConnectionsOpened, setMcpConnectionsOpened] = useState(false);
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!auth.settings) return;
@@ -3626,6 +3631,100 @@ function SettingsPage() {
       >
         {accountSecurityOpened ? <DeviceSettingsSection /> : null}
       </Disclosure>
+      <Disclosure
+        className="m3e-disclosure--settings-account"
+        title="MCP 连接"
+        description="查看并撤销已授权的 AI 客户端和本地工具"
+        leading={<Plug size={18} />}
+        onOpenChange={(open) => {
+          if (open) setMcpConnectionsOpened(true);
+        }}
+      >
+        {mcpConnectionsOpened ? <McpConnectionsSection /> : null}
+      </Disclosure>
+    </div>
+  );
+}
+
+function McpConnectionsSection() {
+  const [connections, setConnections] = useState<McpConnectionDto[]>([]);
+  const [endpoint, setEndpoint] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [connectionToRevoke, setConnectionToRevoke] = useState<McpConnectionDto | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await listMcpConnections();
+      setConnections(result.items);
+      setEndpoint(result.endpoint);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof ApiError ? cause.message : '无法加载 MCP 连接');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const activeConnections = connections.filter((connection) => !connection.revokedAt);
+  return (
+    <div className="settings-section">
+      <h2>MCP 连接</h2>
+      <p className="field-help">
+        网页端 Gemini 或本地 harness 连接此 MCP 地址时会打开 TaskDock
+        登录与授权页。客户端只能访问授权范围内的数据；撤销后访问令牌和刷新令牌立即失效。
+      </p>
+      {endpoint ? (
+        <p className="field-help">
+          MCP 地址：<code>{endpoint}</code>
+        </p>
+      ) : null}
+      {error && <Alert tone="error">{error}</Alert>}
+      {loading ? (
+        <LoadingState label="正在加载 MCP 连接…" />
+      ) : activeConnections.length === 0 ? (
+        <p className="field-help">没有活跃的 MCP 连接。</p>
+      ) : (
+        <div className="settings-device-list">
+          {activeConnections.map((connection) => (
+            <div className="settings-device-row" key={connection.id}>
+              <div className="settings-device-row__identity">
+                <strong>{connection.clientName || connection.name}</strong>
+                <span className="field-help">
+                  权限：{connection.scopes.join(', ') || '无'} · 最近使用{' '}
+                  {formatDeviceTime(connection.lastUsedAt ?? connection.createdAt)}
+                </span>
+              </div>
+              <Button variant="text" onClick={() => setConnectionToRevoke(connection)}>
+                撤销
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+      <ConfirmDialog
+        open={connectionToRevoke !== null}
+        title="撤销 MCP 连接"
+        description={
+          connectionToRevoke
+            ? `“${connectionToRevoke.clientName || connectionToRevoke.name}”将立即失去访问权限，需要重新授权才能再次使用。`
+            : ''
+        }
+        confirmLabel="撤销"
+        onClose={() => setConnectionToRevoke(null)}
+        onConfirm={async () => {
+          if (!connectionToRevoke) return;
+          await revokeMcpConnection(connectionToRevoke.id);
+          setConnections((current) =>
+            current.filter((connection) => connection.id !== connectionToRevoke.id),
+          );
+        }}
+      />
     </div>
   );
 }

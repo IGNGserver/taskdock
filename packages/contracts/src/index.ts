@@ -232,6 +232,18 @@ export interface PlacementDto {
   deletedAt?: string | null;
 }
 
+export interface McpConnectionDto {
+  id: string;
+  clientId: string;
+  clientName: string;
+  name: string;
+  scopes: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
 export interface DeviceDto {
   id: string;
   name: string;

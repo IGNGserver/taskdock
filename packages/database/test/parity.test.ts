@@ -10,6 +10,16 @@ async function migrationFiles(engine: 'postgres' | 'mysql'): Promise<string[]> {
   return files.filter((name) => /^\d+_[a-z0-9_-]+\.sql$/i.test(name)).sort();
 }
 
+async function baselineFile(engine: 'postgres' | 'mysql'): Promise<string> {
+  const files = await migrationFiles(engine);
+  if (engine === 'mysql') {
+    const baseline = files.find((name) => /baseline/i.test(name));
+    if (!baseline) throw new Error('mysql baseline migration is missing');
+    return baseline;
+  }
+  return files[0]!;
+}
+
 function version(name: string): number {
   return Number(/^(\d+)_/.exec(name)![1]);
 }
@@ -28,19 +38,21 @@ async function tableNames(engine: 'postgres' | 'mysql'): Promise<Set<string>> {
 }
 
 describe('two-engine migration parity', () => {
-  it('ships the MySQL baseline at the PostgreSQL baseline version', async () => {
+  it('keeps the MySQL baseline at the PostgreSQL baseline version', async () => {
     const postgres = await migrationFiles('postgres');
     const mysql = await migrationFiles('mysql');
     expect(mysql.length).toBeGreaterThan(0);
-    // MySQL starts from a consolidated baseline; it must be the newest
-    // PostgreSQL version so both engines describe the same schema generation.
-    expect(version(mysql[0]!)).toBe(Math.max(...postgres.map(version)));
+    // MySQL starts from a consolidated baseline that covers PostgreSQL
+    // 0001..N; later schema changes are separate files with matching versions.
+    const baseline = version(await baselineFile('mysql'));
+    expect(baseline).toBeLessThanOrEqual(Math.max(...postgres.map(version)));
+    expect(postgres.some((name) => version(name) === baseline)).toBe(true);
   });
 
   it('adds every later migration to both engines', async () => {
     const postgres = await migrationFiles('postgres');
     const mysql = await migrationFiles('mysql');
-    const baseline = version(mysql[0]!);
+    const baseline = version(await baselineFile('mysql'));
     const later = postgres.map(version).filter((value) => value > baseline);
     const mysqlVersions = new Set(mysql.map(version));
     for (const value of later)
@@ -58,7 +70,7 @@ describe('two-engine migration parity', () => {
 
   it('quotes the reserved identifiers the MySQL schema uses', async () => {
     const baseline = await readFile(
-      resolve(migrationsRoot, 'mysql', (await migrationFiles('mysql'))[0]!),
+      resolve(migrationsRoot, 'mysql', await baselineFile('mysql')),
       'utf8',
     );
     // `rank` and `cursor` are reserved in MySQL; an unquoted occurrence in DDL

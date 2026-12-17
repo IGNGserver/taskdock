@@ -108,6 +108,7 @@ TaskDock 现在处于 **2.0 预览阶段**，发出来的都是预发布版本�
 - [备份与恢复](docs/BACKUP_RESTORE.md)
 - [安全说明](docs/SECURITY.md)——认证、限流、代理信任、密钥处理
 - [同步协议](docs/SYNC_PROTOCOL.md)——离线队列、冲突处理、游标
+- [MCP 集成](docs/MCP.md)——远程 OAuth、本地 stdio 桥接、工具语义、harness/Gemini 配置与兼容矩阵
 - [发布规范](docs/RELEASING.md)——版本号、预发布与稳定版的区别
 - [更新日志](CHANGELOG.md)——每个版本改了什么
 
