@@ -34,6 +34,11 @@ import type pg from 'pg';
 import type { SqlDatabase, SqlSession } from '@devtodo/database';
 import type {
   DeviceRecord,
+  McpAuditEventRecord,
+  McpAuthCodeRecord,
+  McpConnectionRecord,
+  McpOAuthClientRecord,
+  McpRefreshTokenRecord,
   NoteRecord,
   PlacementRecord,
   ProjectRecord,
@@ -306,6 +311,15 @@ export class SqlStore implements Store {
       const challenges = await this.query(
         'DELETE FROM native_auth_challenges WHERE expires_at <= NOW(6) ORDER BY expires_at LIMIT 1000',
       );
+      await this.query(
+        'DELETE FROM mcp_auth_codes WHERE expires_at < NOW(6) - INTERVAL 1 DAY ORDER BY expires_at LIMIT 1000',
+      );
+      await this.query(
+        'DELETE FROM mcp_refresh_tokens WHERE expires_at < NOW(6) - INTERVAL 1 DAY ORDER BY expires_at LIMIT 1000',
+      );
+      await this.query(
+        'DELETE FROM mcp_audit_events WHERE created_at < NOW(6) - INTERVAL 90 DAY ORDER BY created_at LIMIT 1000',
+      );
       return {
         syncChanges: changes.rowCount ?? 0,
         mutationReceipts: receipts.rowCount ?? 0,
@@ -334,6 +348,15 @@ export class SqlStore implements Store {
               (SELECT count(*) FROM deleted_receipts)::int AS receipts,
               (SELECT count(*) FROM deleted_challenges)::int AS challenges`,
       [this.changeRetentionDays],
+    );
+    await this.query(
+      "DELETE FROM mcp_auth_codes WHERE id IN (SELECT id FROM mcp_auth_codes WHERE expires_at < now() - interval '1 day' ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)",
+    );
+    await this.query(
+      "DELETE FROM mcp_refresh_tokens WHERE id IN (SELECT id FROM mcp_refresh_tokens WHERE expires_at < now() - interval '1 day' ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)",
+    );
+    await this.query(
+      "DELETE FROM mcp_audit_events WHERE id IN (SELECT id FROM mcp_audit_events WHERE created_at < now() - interval '90 days' ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED)",
     );
     const row = result.rows[0];
     return {
@@ -902,6 +925,227 @@ export class SqlStore implements Store {
         'WHERE owner_id = $1 AND device_id = $2 AND revoked_at IS NULL',
       [session.ownerId, session.deviceId, this.now()],
     );
+  }
+
+  async createMcpOAuthClient(client: McpOAuthClientRecord): Promise<McpOAuthClientRecord> {
+    await this.query(
+      'INSERT INTO mcp_oauth_clients ' +
+        '(client_id, client_name, redirect_uris, application_type, token_endpoint_auth_method, client_secret_hash, created_at, updated_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+      [
+        client.clientId,
+        client.clientName,
+        JSON.stringify(client.redirectUris),
+        client.applicationType,
+        client.tokenEndpointAuthMethod,
+        client.clientSecretHash,
+        client.createdAt,
+        client.updatedAt,
+      ],
+    );
+    return client;
+  }
+
+  async findMcpOAuthClient(clientId: string): Promise<McpOAuthClientRecord | undefined> {
+    const result = await this.query(
+      'SELECT client_id, client_name, redirect_uris, application_type, token_endpoint_auth_method, client_secret_hash, created_at, updated_at ' +
+        'FROM mcp_oauth_clients WHERE client_id = $1',
+      [clientId],
+    );
+    return result.rows[0] ? mcpClientRecord(result.rows[0]) : undefined;
+  }
+
+  async createMcpConnection(connection: McpConnectionRecord): Promise<McpConnectionRecord> {
+    await this.owner(connection.ownerId);
+    await this.query(
+      'INSERT INTO mcp_connections ' +
+        '(id, owner_id, client_id, name, scopes, created_at, updated_at, last_used_at, revoked_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      [
+        connection.id,
+        connection.ownerId,
+        connection.clientId,
+        connection.name,
+        JSON.stringify(connection.scopes),
+        connection.createdAt,
+        connection.updatedAt,
+        connection.lastUsedAt,
+        connection.revokedAt,
+      ],
+    );
+    return connection;
+  }
+
+  async getMcpConnection(id: string): Promise<McpConnectionRecord | undefined> {
+    const result = await this.query(
+      'SELECT id, owner_id, client_id, name, scopes, created_at, updated_at, last_used_at, revoked_at ' +
+        'FROM mcp_connections WHERE id = $1',
+      [id],
+    );
+    return result.rows[0] ? mcpConnectionRecord(result.rows[0]) : undefined;
+  }
+
+  async listMcpConnections(ownerId: string): Promise<McpConnectionRecord[]> {
+    await this.owner(ownerId);
+    const result = await this.query(
+      'SELECT id, owner_id, client_id, name, scopes, created_at, updated_at, last_used_at, revoked_at ' +
+        'FROM mcp_connections WHERE owner_id = $1 ORDER BY created_at DESC, id ASC',
+      [ownerId],
+    );
+    return result.rows.map((row) => mcpConnectionRecord(row));
+  }
+
+  async updateMcpConnectionLastUsed(id: string, at: string): Promise<void> {
+    await this.query(
+      'UPDATE mcp_connections SET last_used_at = $2, updated_at = $2 WHERE id = $1 AND revoked_at IS NULL',
+      [id, at],
+    );
+  }
+
+  async revokeMcpConnection(
+    ownerId: string,
+    id: string,
+    revokedAt: string,
+  ): Promise<McpConnectionRecord> {
+    const existing = await this.getMcpConnection(id);
+    if (!existing || existing.ownerId !== ownerId)
+      throw new DomainError('ENTITY_NOT_FOUND', 'MCP 连接不存在');
+    return (await this.revokeMcpConnectionById(id, revokedAt))!;
+  }
+
+  async revokeMcpConnectionById(
+    id: string,
+    revokedAt: string,
+  ): Promise<McpConnectionRecord | undefined> {
+    const existing = await this.getMcpConnection(id);
+    if (!existing) return undefined;
+    await this.query(
+      'UPDATE mcp_connections SET revoked_at = COALESCE(revoked_at, $2), updated_at = COALESCE(revoked_at, $2) WHERE id = $1',
+      [id, revokedAt],
+    );
+    await this.revokeMcpRefreshTokensByConnection(id, revokedAt);
+    return this.getMcpConnection(id);
+  }
+
+  async createMcpAuthCode(code: McpAuthCodeRecord): Promise<McpAuthCodeRecord> {
+    await this.owner(code.ownerId);
+    await this.query(
+      'INSERT INTO mcp_auth_codes ' +
+        '(id, code_hash, client_id, owner_id, redirect_uri, scopes, code_challenge, resource, connection_name, expires_at, used_at, created_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)',
+      [
+        code.id,
+        code.codeHash,
+        code.clientId,
+        code.ownerId,
+        code.redirectUri,
+        JSON.stringify(code.scopes),
+        code.codeChallenge,
+        code.resource,
+        code.connectionName,
+        code.expiresAt,
+        code.usedAt,
+        code.createdAt,
+      ],
+    );
+    return code;
+  }
+
+  async findMcpAuthCodeByHash(codeHash: string): Promise<McpAuthCodeRecord | undefined> {
+    const result = await this.query(
+      'SELECT id, code_hash, client_id, owner_id, redirect_uri, scopes, code_challenge, resource, connection_name, expires_at, used_at, created_at ' +
+        'FROM mcp_auth_codes WHERE code_hash = $1 FOR UPDATE',
+      [codeHash],
+    );
+    return result.rows[0] ? mcpAuthCodeRecord(result.rows[0]) : undefined;
+  }
+
+  async markMcpAuthCodeUsed(id: string, usedAt: string): Promise<void> {
+    await this.query('UPDATE mcp_auth_codes SET used_at = $2 WHERE id = $1 AND used_at IS NULL', [
+      id,
+      usedAt,
+    ]);
+  }
+
+  async createMcpRefreshToken(token: McpRefreshTokenRecord): Promise<McpRefreshTokenRecord> {
+    await this.owner(token.ownerId);
+    await this.query(
+      'INSERT INTO mcp_refresh_tokens ' +
+        '(id, connection_id, owner_id, client_id, token_hash, expires_at, used_at, replaced_by_id, revoked_at, created_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+      [
+        token.id,
+        token.connectionId,
+        token.ownerId,
+        token.clientId,
+        token.tokenHash,
+        token.expiresAt,
+        token.usedAt,
+        token.replacedById,
+        token.revokedAt,
+        token.createdAt,
+      ],
+    );
+    return token;
+  }
+
+  async findMcpRefreshTokenByHash(tokenHash: string): Promise<McpRefreshTokenRecord | undefined> {
+    const result = await this.query(
+      'SELECT id, connection_id, owner_id, client_id, token_hash, expires_at, used_at, replaced_by_id, revoked_at, created_at ' +
+        'FROM mcp_refresh_tokens WHERE token_hash = $1 FOR UPDATE',
+      [tokenHash],
+    );
+    return result.rows[0] ? mcpRefreshTokenRecord(result.rows[0]) : undefined;
+  }
+
+  async markMcpRefreshTokenUsed(id: string, usedAt: string, replacedById: string): Promise<void> {
+    await this.query(
+      'UPDATE mcp_refresh_tokens SET used_at = $2, replaced_by_id = $3 WHERE id = $1',
+      [id, usedAt, replacedById],
+    );
+  }
+
+  async updateMcpRefreshTokenExpiry(id: string, expiresAt: string): Promise<void> {
+    await this.query(
+      'UPDATE mcp_refresh_tokens SET expires_at = $2 WHERE id = $1 AND revoked_at IS NULL',
+      [id, expiresAt],
+    );
+  }
+
+  async revokeMcpRefreshTokensByConnection(connectionId: string, revokedAt: string): Promise<void> {
+    await this.query(
+      'UPDATE mcp_refresh_tokens SET revoked_at = $2 WHERE connection_id = $1 AND revoked_at IS NULL',
+      [connectionId, revokedAt],
+    );
+  }
+
+  async appendMcpAuditEvent(event: McpAuditEventRecord): Promise<void> {
+    await this.query(
+      'INSERT INTO mcp_audit_events ' +
+        '(id, owner_id, client_id, connection_id, event, tool_name, outcome, request_id, created_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      [
+        event.id,
+        event.ownerId,
+        event.clientId,
+        event.connectionId,
+        event.event,
+        event.toolName,
+        event.outcome,
+        event.requestId,
+        event.createdAt,
+      ],
+    );
+  }
+
+  async listMcpAuditEvents(ownerId: string, limit = 100): Promise<McpAuditEventRecord[]> {
+    const bounded = Math.max(1, Math.min(Math.trunc(limit), 500));
+    const result = await this.query(
+      'SELECT id, owner_id, client_id, connection_id, event, tool_name, outcome, request_id, created_at ' +
+        'FROM mcp_audit_events WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2',
+      [ownerId, bounded],
+    );
+    return result.rows.map((row) => mcpAuditEventRecord(row));
   }
 
   async createProject(
@@ -3047,6 +3291,98 @@ function requirePageCursor(value: string, expected?: PageCursor['group']): PageC
   } catch {
     throw new DomainError('VALIDATION_FAILED', '列表游标无效');
   }
+}
+
+function mcpJsonStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string');
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (Array.isArray(parsed))
+        return parsed.filter((item): item is string => typeof item === 'string');
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function mcpClientRecord(row: Row): McpOAuthClientRecord {
+  const applicationType = String(row.application_type);
+  const authMethod = String(row.token_endpoint_auth_method);
+  return {
+    clientId: String(row.client_id),
+    clientName: String(row.client_name),
+    redirectUris: mcpJsonStringArray(row.redirect_uris),
+    applicationType: applicationType === 'native' ? 'native' : 'web',
+    tokenEndpointAuthMethod:
+      authMethod === 'none' || authMethod === 'client_secret_post'
+        ? authMethod
+        : 'client_secret_basic',
+    clientSecretHash: row.client_secret_hash === null ? null : String(row.client_secret_hash),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  };
+}
+
+function mcpConnectionRecord(row: Row): McpConnectionRecord {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    clientId: String(row.client_id),
+    name: String(row.name),
+    scopes: mcpJsonStringArray(row.scopes),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+    lastUsedAt: nullableIso(row.last_used_at),
+    revokedAt: nullableIso(row.revoked_at),
+  };
+}
+
+function mcpAuthCodeRecord(row: Row): McpAuthCodeRecord {
+  return {
+    id: String(row.id),
+    codeHash: String(row.code_hash),
+    clientId: String(row.client_id),
+    ownerId: String(row.owner_id),
+    redirectUri: String(row.redirect_uri),
+    scopes: mcpJsonStringArray(row.scopes),
+    codeChallenge: String(row.code_challenge),
+    resource: String(row.resource),
+    connectionName: String(row.connection_name),
+    expiresAt: iso(row.expires_at),
+    usedAt: nullableIso(row.used_at),
+    createdAt: iso(row.created_at),
+  };
+}
+
+function mcpRefreshTokenRecord(row: Row): McpRefreshTokenRecord {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    ownerId: String(row.owner_id),
+    clientId: String(row.client_id),
+    tokenHash: String(row.token_hash),
+    expiresAt: iso(row.expires_at),
+    usedAt: nullableIso(row.used_at),
+    replacedById: row.replaced_by_id === null ? null : String(row.replaced_by_id),
+    revokedAt: nullableIso(row.revoked_at),
+    createdAt: iso(row.created_at),
+  };
+}
+
+function mcpAuditEventRecord(row: Row): McpAuditEventRecord {
+  return {
+    id: String(row.id),
+    ownerId: row.owner_id === null ? null : String(row.owner_id),
+    clientId: row.client_id === null ? null : String(row.client_id),
+    connectionId: row.connection_id === null ? null : String(row.connection_id),
+    event: String(row.event),
+    toolName: row.tool_name === null ? null : String(row.tool_name),
+    outcome: String(row.outcome),
+    requestId: row.request_id === null ? null : String(row.request_id),
+    createdAt: iso(row.created_at),
+  };
 }
 
 function sessionRecord(row: Row): RefreshSessionRecord {

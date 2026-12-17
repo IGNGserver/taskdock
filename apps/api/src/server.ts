@@ -41,6 +41,8 @@ import websocket, { type WebSocket as HubWebSocket } from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
 import { AuthService, type AuthConfig } from './auth.js';
+import { McpOAuthService } from './mcp/oauth.js';
+import { registerMcpRoutes } from './mcp/routes.js';
 import { DatabaseConstraintError, SqlStore } from './sql-store.js';
 import { SqlTreeStore } from './sql-tree-store.js';
 import { assertProductionSecrets } from './runtime-secrets.js';
@@ -96,6 +98,10 @@ export interface AppConfig extends AuthConfig {
    * be switched off through this knob.
    */
   authLoginRateLimit: number;
+  mcpEnabled: boolean;
+  mcpPublicOrigin: string;
+  mcpAccessTokenTtlSeconds: number;
+  mcpRefreshTokenTtlDays: number;
 }
 
 export interface BuildServerOptions {
@@ -171,12 +177,24 @@ const defaultConfig: AppConfig = {
   httpRequestTimeoutMs: Number(process.env['HTTP_REQUEST_TIMEOUT_MS'] ?? 30_000),
   httpConnectionTimeoutMs: Number(process.env['HTTP_CONNECTION_TIMEOUT_MS'] ?? 10_000),
   authLoginRateLimit: Number(process.env['AUTH_LOGIN_RATE_LIMIT'] ?? 10),
+  mcpEnabled: process.env['MCP_ENABLED'] !== 'false',
+  mcpPublicOrigin:
+    process.env['MCP_PUBLIC_ORIGIN'] || process.env['APP_ORIGIN'] || 'http://localhost:3000',
+  mcpAccessTokenTtlSeconds: Number(process.env['MCP_ACCESS_TOKEN_TTL_SECONDS'] || 900),
+  mcpRefreshTokenTtlDays: Number(process.env['MCP_REFRESH_TOKEN_TTL_DAYS'] || 30),
 };
 
 export async function buildServer(
   options: BuildServerOptions = {},
 ): Promise<{ app: FastifyInstance; store: Store; config: AppConfig }> {
   const config = { ...defaultConfig, ...options.config };
+  if (options.config?.mcpPublicOrigin === undefined && !process.env['MCP_PUBLIC_ORIGIN']) {
+    try {
+      config.mcpPublicOrigin = new URL(config.appOrigin).origin;
+    } catch {
+      /* Runtime validation reports a malformed APP_ORIGIN. */
+    }
+  }
   validateRuntimeConfig(config);
   const store = options.store ?? (await createStore(config));
   await initStore(store, config);
@@ -246,6 +264,9 @@ export async function buildServer(
     keepAliveTimeout: 5_000,
     genReqId: () => cryptoUuid(),
   });
+  const mcpOAuth = new McpOAuthService(store, config, {
+    log: (entry) => app.log.info(entry),
+  });
   app.addHook('onRequest', async (request) => {
     if (
       request.url.startsWith('/api/v2/sync/') ||
@@ -290,7 +311,7 @@ export async function buildServer(
     credentials: true,
     origin: (origin, callback) => {
       if (!origin || nativeOrigins.includes(origin)) callback(null, true);
-      else callback(new Error('origin is not allowed'), false);
+      else callback(null, false);
     },
   });
   await app.register(helmet, {
@@ -1018,7 +1039,19 @@ export async function buildServer(
     { prefix: '/api/v1' },
   );
 
-  registerV2Routes(app, auth, treeStoreFor(store, cache));
+  const tree = treeStoreFor(store, cache);
+  registerV2Routes(app, auth, tree, mcpOAuth);
+  if (config.mcpEnabled) {
+    registerMcpRoutes(app, {
+      config,
+      auth,
+      store,
+      tree,
+      mcpOAuth,
+      rateLimiter,
+      log: (entry) => app.log.info(entry),
+    });
+  }
 
   if (webBuildAvailable) {
     app.addHook('onSend', async (request, reply, payload) => {
@@ -1065,7 +1098,12 @@ export async function buildServer(
   return { app, store, config };
 }
 
-function registerV2Routes(app: FastifyInstance, auth: AuthService, tree: V2TreeStore): void {
+function registerV2Routes(
+  app: FastifyInstance,
+  auth: AuthService,
+  tree: V2TreeStore,
+  mcpOAuth: McpOAuthService,
+): void {
   app.register(
     async (api) => {
       const bootstrap = new BootstrapSnapshots(tree);
@@ -1885,6 +1923,15 @@ function registerV2Routes(app: FastifyInstance, auth: AuthService, tree: V2TreeS
           ),
         };
       });
+      api.get('/mcp/connections', async (request) => ({
+        items: await mcpOAuth.listConnections(request.auth!.ownerId),
+        endpoint: mcpOAuth.canonicalResource,
+      }));
+      api.delete('/mcp/connections/:id', async (request) => {
+        const id = uuidSchema.parse((request.params as { id: string }).id);
+        await mcpOAuth.revokeConnection(request.auth!.ownerId, id, request.id);
+        return { ok: true };
+      });
       api.get('/ws', { websocket: true }, (socket, request) => {
         const tracked = trackWebSocket(socket, request);
         if (!tracked) return;
@@ -2161,6 +2208,33 @@ function validateRuntimeConfig(config: AppConfig): void {
     throw new Error('retention windows and timeout values must be integers between 1 and 120000');
   if (!Number.isInteger(config.authLoginRateLimit) || config.authLoginRateLimit < 1)
     throw new Error('AUTH_LOGIN_RATE_LIMIT must be an integer of at least 1');
+  let mcpPublicOrigin: URL;
+  try {
+    mcpPublicOrigin = new URL(config.mcpPublicOrigin);
+  } catch {
+    throw new Error('MCP_PUBLIC_ORIGIN must be an absolute HTTP or HTTPS origin');
+  }
+  if (
+    (mcpPublicOrigin.protocol !== 'http:' && mcpPublicOrigin.protocol !== 'https:') ||
+    mcpPublicOrigin.pathname !== '/' ||
+    mcpPublicOrigin.search ||
+    mcpPublicOrigin.hash ||
+    mcpPublicOrigin.username ||
+    mcpPublicOrigin.password
+  )
+    throw new Error('MCP_PUBLIC_ORIGIN must be a bare HTTP or HTTPS origin');
+  if (
+    !Number.isInteger(config.mcpAccessTokenTtlSeconds) ||
+    config.mcpAccessTokenTtlSeconds < 60 ||
+    config.mcpAccessTokenTtlSeconds > 86_400
+  )
+    throw new Error('MCP_ACCESS_TOKEN_TTL_SECONDS must be an integer between 60 and 86400');
+  if (
+    !Number.isInteger(config.mcpRefreshTokenTtlDays) ||
+    config.mcpRefreshTokenTtlDays < 1 ||
+    config.mcpRefreshTokenTtlDays > 3_650
+  )
+    throw new Error('MCP_REFRESH_TOKEN_TTL_DAYS must be an integer between 1 and 3650');
   if (!Number.isInteger(config.dbPoolMax) || config.dbPoolMax < 1 || config.dbPoolMax > 100)
     throw new Error('DB_POOL_MAX must be an integer between 1 and 100');
   if (
@@ -2553,7 +2627,15 @@ function requestOrigin(request: FastifyRequest): string | undefined {
 function redactSensitiveUrl(value: string): string {
   try {
     const url = new URL(value, 'http://devtodo.invalid');
-    for (const key of ['accessToken', 'refreshToken', 'token', 'ticket']) {
+    for (const key of [
+      'accessToken',
+      'refreshToken',
+      'token',
+      'ticket',
+      'code',
+      'client_secret',
+      'password',
+    ]) {
       if (url.searchParams.has(key)) url.searchParams.set(key, '[REDACTED]');
     }
     return `${url.pathname}${url.search}${url.hash}`;

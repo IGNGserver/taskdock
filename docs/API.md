@@ -65,3 +65,14 @@ v2 设置通过 `/api/v2/settings` 保存 `ROOT/RECENT_FOLDER` 目标；`GET /ap
 `GET /search/tasks` 仍是有结果上限的搜索接口（`limit` 默认为 100、最大 500），不提供跨请求的搜索游标。
 
 `GET /sync/snapshot` 与列表接口不同：V1 返回一次数据库一致性快照和对应游标，客户端在一个 IndexedDB 事务中替换/合并本地实体。当前实现针对单 Owner V1 使用有界的完整快照；高容量分页快照属于 ADR 0001 记录的升级边界，不得用普通列表分页响应冒充同步快照。
+
+## MCP 接入
+
+除 REST API 外，TaskDock 在同一 origin 提供 Streamable HTTP MCP 端点 `/mcp` 与 OAuth 2.1 授权端点：
+
+- `GET /.well-known/oauth-protected-resource`、`GET /.well-known/oauth-protected-resource/mcp`、`GET /.well-known/oauth-authorization-server`
+- `GET /oauth/authorize`、`POST /oauth/authorize/login`、`POST /oauth/authorize/decision`
+- `POST /oauth/register`（RFC 7591 DCR）、`POST /oauth/token`（授权码 + PKCE S256、刷新令牌）、`POST /oauth/revoke`（RFC 7009）
+- `GET /api/v2/mcp/connections` 返回 `{ items, endpoint }`，`DELETE /api/v2/mcp/connections/:id` 撤销 MCP 连接
+
+MCP 访问令牌只对 `/mcp` 有效，不等同于普通 TaskDock 登录令牌；scope 为 `tasks:read`/`tasks:write`。工具清单、OAuth 行为、安全边界、harness/Gemini 配置和兼容矩阵见 [MCP 集成](MCP.md)。

@@ -63,6 +63,13 @@ export class AuthService {
     });
   }
 
+  async verifyCredentials(username: string, password: string): Promise<UserDto> {
+    const user = await this.store.findUserByUsername(username);
+    if (!user || user.disabledAt || !(await argon2.verify(user.passwordHash, password)))
+      throw new DomainError('AUTH_INVALID_CREDENTIALS', '用户名或密码错误');
+    return { id: user.id, username: user.username, createdAt: user.createdAt };
+  }
+
   async login(input: {
     username: string;
     password: string;
@@ -70,9 +77,7 @@ export class AuthService {
     deviceName?: string;
     platform?: string;
   }): Promise<AuthResult> {
-    const user = await this.store.findUserByUsername(input.username);
-    if (!user || user.disabledAt || !(await argon2.verify(user.passwordHash, input.password)))
-      throw new DomainError('AUTH_INVALID_CREDENTIALS', '用户名或密码错误');
+    const user = await this.verifyCredentials(input.username, input.password);
     const refreshToken = randomBytes(48).toString('base64url');
     const deviceName = input.deviceName ?? '未命名设备';
     const platform = input.platform ?? 'web';
@@ -91,7 +96,7 @@ export class AuthService {
       return {
         accessToken: await this.signAccessToken(user.id, device.id),
         refreshToken,
-        user: { id: user.id, username: user.username, createdAt: user.createdAt },
+        user,
         device,
       };
     });

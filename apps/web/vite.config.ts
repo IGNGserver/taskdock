@@ -151,6 +151,9 @@ export default defineConfig({
       '/api': { target: 'http://127.0.0.1:3000', ws: true },
       '/health': 'http://127.0.0.1:3000',
       '/version': 'http://127.0.0.1:3000',
+      '/.well-known': 'http://127.0.0.1:3000',
+      '/oauth': 'http://127.0.0.1:3000',
+      '/mcp': 'http://127.0.0.1:3000',
     },
   },
   build: {

@@ -141,6 +141,59 @@
             "type": "integer"
           }
         }
+      },
+      "McpConnection": {
+        "type": "object",
+        "required": [
+          "id",
+          "clientId",
+          "clientName",
+          "name",
+          "scopes",
+          "createdAt",
+          "updatedAt",
+          "lastUsedAt",
+          "revokedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "clientName": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastUsedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "revokedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        }
       }
     }
   },
@@ -807,7 +860,12 @@
             "name": "maxBytes",
             "in": "query",
             "description": "UTF-8 response target. Returns a contiguous change prefix and advances only to its last record. One oversized entity is allowed alone so progress is always possible.",
-            "schema": { "type": "integer", "minimum": 16384, "maximum": 1048576, "default": 524288 }
+            "schema": {
+              "type": "integer",
+              "minimum": 16384,
+              "maximum": 1048576,
+              "default": 524288
+            }
           }
         ],
         "responses": {
@@ -832,7 +890,11 @@
       }
     },
     "/v2/sync/capabilities": {
-      "servers": [{ "url": "/api" }],
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
       "get": {
         "summary": "Discover progressive synchronization support",
         "responses": {
@@ -843,7 +905,11 @@
       }
     },
     "/v2/sync/preview": {
-      "servers": [{ "url": "/api" }],
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
       "get": {
         "summary": "Read today's placements and a lightweight directory window",
         "description": "Returns changes and complete=false. Excludes large notes. Apply without changing the global sync cursor or deleting absent entities.",
@@ -852,12 +918,19 @@
             "name": "localDate",
             "in": "query",
             "required": true,
-            "schema": { "type": "string", "format": "date" }
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
           },
           {
             "name": "parentFolderId",
             "in": "query",
-            "schema": { "type": "string", "default": "root", "description": "Folder UUID or root" }
+            "schema": {
+              "type": "string",
+              "default": "root",
+              "description": "Folder UUID or root"
+            }
           }
         ],
         "responses": {
@@ -868,7 +941,11 @@
       }
     },
     "/v2/sync/bootstrap": {
-      "servers": [{ "url": "/api" }],
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
       "post": {
         "summary": "Create an immutable owner-scoped snapshot",
         "description": "Captures one consistent view and its baseline cursor. PostgreSQL pages survive restarts and work across API instances. Valid for 30 minutes; pages target 200 changes and 512 KB, with oversized individual entities on their own page.",
@@ -879,7 +956,12 @@
               "schema": {
                 "type": "object",
                 "required": ["localDate"],
-                "properties": { "localDate": { "type": "string", "format": "date" } }
+                "properties": {
+                  "localDate": {
+                    "type": "string",
+                    "format": "date"
+                  }
+                }
               }
             }
           }
@@ -893,11 +975,25 @@
                   "type": "object",
                   "required": ["snapshotId", "cursor", "expiresAt", "pageCount", "protocolVersion"],
                   "properties": {
-                    "snapshotId": { "type": "string", "format": "uuid" },
-                    "cursor": { "type": "string", "pattern": "^[0-9]+$" },
-                    "expiresAt": { "type": "string", "format": "date-time" },
-                    "pageCount": { "type": "integer", "minimum": 1 },
-                    "protocolVersion": { "const": 2 }
+                    "snapshotId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "cursor": {
+                      "type": "string",
+                      "pattern": "^[0-9]+$"
+                    },
+                    "expiresAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "pageCount": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "protocolVersion": {
+                      "const": 2
+                    }
                   }
                 }
               }
@@ -907,7 +1003,11 @@
       }
     },
     "/v2/sync/bootstrap/{id}": {
-      "servers": [{ "url": "/api" }],
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
       "get": {
         "summary": "Read a fixed snapshot page, including safe replays",
         "parameters": [
@@ -915,13 +1015,19 @@
             "name": "id",
             "in": "path",
             "required": true,
-            "schema": { "type": "string", "format": "uuid" }
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           },
           {
             "name": "page",
             "in": "query",
             "required": true,
-            "schema": { "type": "integer", "minimum": 0 }
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -931,7 +1037,9 @@
           "410": {
             "description": "SYNC_CURSOR_EXPIRED: unknown, expired or inaccessible owner-scoped snapshot/page. Rebuild while preserving cache and pending mutations."
           },
-          "400": { "description": "Invalid page index or snapshot UUID." }
+          "400": {
+            "description": "Invalid page index or snapshot UUID."
+          }
         }
       }
     },
@@ -1030,7 +1138,10 @@
           {
             "name": "view",
             "in": "query",
-            "schema": { "type": "string", "enum": ["summary"] },
+            "schema": {
+              "type": "string",
+              "enum": ["summary"]
+            },
             "description": "Optional summary returns only { task }, without notes or relations."
           }
         ],
@@ -1098,7 +1209,11 @@
       }
     },
     "/v2/today": {
-      "servers": [{ "url": "/api" }],
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
       "get": {
         "summary": "Read a local date and its placements without creating it",
         "description": "Authenticated, private/no-store read. Returns point=null and items=[] when the date does not exist. Includes lightweight v2 task rows, never note bodies or steps. Does not advance the sync cursor. Older Hubs may return 404; clients can fall back to read-only date/placement queries.",
@@ -1107,7 +1222,10 @@
             "name": "localDate",
             "in": "query",
             "required": true,
-            "schema": { "type": "string", "format": "date" }
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
           }
         ],
         "responses": {
@@ -1123,18 +1241,32 @@
                       "type": ["object", "null"],
                       "required": ["id", "type", "localDate", "rank", "version"],
                       "properties": {
-                        "id": { "type": "string", "format": "uuid" },
-                        "type": { "const": "DATE" },
-                        "localDate": { "type": "string", "format": "date" },
-                        "rank": { "type": "string" },
-                        "version": { "type": "integer" }
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "type": {
+                          "const": "DATE"
+                        },
+                        "localDate": {
+                          "type": "string",
+                          "format": "date"
+                        },
+                        "rank": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "integer"
+                        }
                       }
                     },
                     "items": {
                       "type": "array",
                       "items": {
                         "allOf": [
-                          { "$ref": "#/components/schemas/Placement" },
+                          {
+                            "$ref": "#/components/schemas/Placement"
+                          },
                           {
                             "type": "object",
                             "required": ["task"],
@@ -1150,15 +1282,26 @@
                                   "version"
                                 ],
                                 "properties": {
-                                  "id": { "type": "string", "format": "uuid" },
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
                                   "parentFolderId": {
                                     "type": ["string", "null"],
                                     "format": "uuid"
                                   },
-                                  "title": { "type": "string" },
-                                  "status": { "enum": ["TODO", "IN_PROGRESS", "DONE"] },
-                                  "rank": { "type": "string" },
-                                  "version": { "type": "integer" }
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "status": {
+                                    "enum": ["TODO", "IN_PROGRESS", "DONE"]
+                                  },
+                                  "rank": {
+                                    "type": "string"
+                                  },
+                                  "version": {
+                                    "type": "integer"
+                                  }
                                 }
                               }
                             }
@@ -1171,8 +1314,12 @@
               }
             }
           },
-          "400": { "description": "Missing or invalid localDate" },
-          "401": { "description": "Authentication required" }
+          "400": {
+            "description": "Missing or invalid localDate"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
         }
       }
     },
@@ -1335,18 +1482,27 @@
           {
             "name": "parentFolderId",
             "in": "query",
-            "schema": { "type": "string" },
+            "schema": {
+              "type": "string"
+            },
             "description": "Folder UUID or root (default)."
           },
           {
             "name": "limit",
             "in": "query",
-            "schema": { "type": "integer", "minimum": 1, "maximum": 200 }
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
           },
           {
             "name": "cursor",
             "in": "query",
-            "schema": { "type": "string", "maxLength": 1024 },
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            },
             "description": "Opaque nextCursor from the preceding page. Requires limit."
           }
         ],
@@ -1537,6 +1693,66 @@
         "responses": {
           "101": {
             "description": "switching protocols"
+          }
+        }
+      }
+    },
+    "/v2/mcp/connections": {
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
+      "get": {
+        "description": "List the owner's MCP OAuth connections (active and revoked). Requires normal TaskDock bearer authentication, not an MCP token.",
+        "responses": {
+          "200": {
+            "description": "TaskDock v2 GET /v2/mcp/connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["items", "endpoint"],
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/McpConnection"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/mcp/connections/{id}": {
+      "servers": [
+        {
+          "url": "/api"
+        }
+      ],
+      "delete": {
+        "description": "Revoke an MCP OAuth connection owned by the current user. Access and refresh tokens for the connection stop working immediately.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "TaskDock v2 DELETE /v2/mcp/connections/{id}"
           }
         }
       }
