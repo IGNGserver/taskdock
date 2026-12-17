@@ -287,4 +287,3 @@ E2E_REAL=1 pnpm exec playwright test apps/web/e2e/mcp-ui.spec.ts --project=chrom
 - 登录页是 TaskDock 内置的服务端 HTML 页面，复用现有用户名/密码与限流，不复用网页端已有的 refresh cookie 会话（OAuth 流程中会要求重新输入 TaskDock 密码）。
 - 远程 MCP 需要浏览器完成 OAuth；纯无头环境可先用 `--no-browser` 打印授权 URL，在另一台有浏览器的设备打开并完成回调（回调必须能访问运行 CLI 的本机回环端口；远程无头机器需要端口转发）。
 - 所有实际远程/网页客户端测试前都需要 HTTPS 配置和授权测试账号；本次按要求未上线、未建公网隧道、未连接真实账户。
-- 本次在隔离 PostgreSQL 18.6 上执行 `pnpm test:integration` 时，脚本 `scripts/integration-smoke.ts:296` 的既有并发幂等 mutation 用例在 `tasks_pkey` 上出现重复键冲突（改动未触碰该逻辑，MCP 的 SQL 流程另用隔离脚本验证通过）；交给维护者另行排查。

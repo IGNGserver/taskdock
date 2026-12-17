@@ -142,11 +142,16 @@ async function main(): Promise<void> {
       );
     }
 
+    // SQL retention compares receipts to the database's real clock. Keep
+    // this fixture clock stable within the run but never freeze it to a date
+    // whose receipts can already be expired when this smoke test runs.
+    const fixtureTimestamp = Date.now();
+    const fixtureClock = () => new Date(fixtureTimestamp);
     const primary = new SqlStore(testDatabase(), {
-      clock: () => new Date('2026-09-04T10:00:00.000Z'),
+      clock: fixtureClock,
     });
     const peer = new SqlStore(testDatabase(), {
-      clock: () => new Date('2026-09-04T10:00:00.000Z'),
+      clock: fixtureClock,
     });
     stores.push(primary, peer);
     await primary.init();
@@ -351,7 +356,7 @@ async function main(): Promise<void> {
     await closeStore(peer);
     await closeStore(primary);
     const restartStore = new SqlStore(testDatabase(), {
-      clock: () => new Date('2026-09-04T10:00:00.000Z'),
+      clock: fixtureClock,
     });
     stores.push(restartStore);
     await restartStore.init();
