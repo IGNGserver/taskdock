@@ -23,7 +23,7 @@ VERSION_PATTERN = re.compile(
 CHINESE_PATTERN = re.compile(r'[\u4e00-\u9fff]')
 SHA256_PATTERN = re.compile(r'^sha256:[0-9a-f]{64}$')
 COMMIT_SHA_PATTERN = re.compile(r'^[0-9a-f]{40}$')
-DEFAULT_REGISTRY_IMAGE = 'ghcr.io/inggserver/taskdock'
+DEFAULT_REGISTRY_IMAGE = 'ghcr.io/igngserver/taskdock'
 DEFAULT_WORKFLOW_PATH = '.github/workflows/ci.yml'
 
 
@@ -313,7 +313,7 @@ def release_body(changes: str, version: str) -> str:
         '\n\n---\n\n'
         '## Docker 镜像\n\n'
         '```text\n'
-        f'ghcr.io/inggserver/taskdock:{version}\n'
+        f'ghcr.io/igngserver/taskdock:{version}\n'
         '```\n'
         '\n## 本次附件\n\n'
         '- 已签名 Android APK\n'

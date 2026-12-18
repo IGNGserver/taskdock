@@ -129,7 +129,7 @@ class ReleasePreflightTest(unittest.TestCase):
                     validate_release_inputs(version, release_type, changes)
         body = release_body('更新说明', '2.0.0')
         self.assertIn('更新说明', body)
-        self.assertIn('ghcr.io/inggserver/taskdock:2.0.0', body)
+        self.assertIn('ghcr.io/igngserver/taskdock:2.0.0', body)
         self.assertIn('已签名 Android APK', body)
 
     def test_target_ref_requires_master_tip(self):

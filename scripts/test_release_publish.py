@@ -444,7 +444,7 @@ class ReleasePublishTest(unittest.TestCase):
                 'GITHUB_SHA': SHA,
                 'GH_TOKEN': 'test-token',
                 'GHCR_USERNAME': 'tester',
-                'REGISTRY_IMAGE': 'ghcr.io/inggserver/taskdock',
+                'REGISTRY_IMAGE': 'ghcr.io/igngserver/taskdock',
                 'RELEASE_VERSION': '2.0.0',
                 'RELEASE_TYPE': 'release',
                 'RELEASE_CHANGES': '中文说明',
@@ -475,8 +475,8 @@ class ReleasePublishTest(unittest.TestCase):
 
     def test_registry_image_and_input_validation(self):
         self.assertEqual(
-            parse_registry_image('ghcr.io/inggserver/taskdock'),
-            ('ghcr.io', 'inggserver/taskdock'),
+            parse_registry_image('ghcr.io/igngserver/taskdock'),
+            ('ghcr.io', 'igngserver/taskdock'),
         )
         for image in ['', 'ghcr.io/taskdock', 'ghcr.io//taskdock']:
             with self.subTest(image=image):
