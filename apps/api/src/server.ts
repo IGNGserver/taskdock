@@ -41,7 +41,7 @@ import websocket, { type WebSocket as HubWebSocket } from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
 import { AuthService, type AuthConfig } from './auth.js';
-import { McpOAuthService } from './mcp/oauth.js';
+import { McpOAuthService, MCP_TOKEN_MAX_NAME_LENGTH, MCP_TOKEN_MAX_TTL_DAYS } from './mcp/oauth.js';
 import { registerMcpRoutes } from './mcp/routes.js';
 import { DatabaseConstraintError, SqlStore } from './sql-store.js';
 import { SqlTreeStore } from './sql-tree-store.js';
@@ -52,6 +52,17 @@ import { BootstrapSnapshots } from './sync-bootstrap.js';
 import { budgetSyncPull } from './sync-byte-budget.js';
 
 const pageLimitSchema = z.coerce.number().int().min(1).max(500).default(100);
+const mcpTokenCreateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(MCP_TOKEN_MAX_NAME_LENGTH),
+    scopes: z
+      .array(z.enum(['tasks:read', 'tasks:write']))
+      .min(1)
+      .max(2)
+      .optional(),
+    expiresInDays: z.number().int().min(1).max(MCP_TOKEN_MAX_TTL_DAYS).optional(),
+  })
+  .strict();
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 const defaultWebRoot = resolve(moduleDirectory, '../../web/dist');
 
@@ -1930,6 +1941,24 @@ function registerV2Routes(
       api.delete('/mcp/connections/:id', async (request) => {
         const id = uuidSchema.parse((request.params as { id: string }).id);
         await mcpOAuth.revokeConnection(request.auth!.ownerId, id, request.id);
+        return { ok: true };
+      });
+      api.get('/mcp/tokens', async (request) => ({
+        items: await mcpOAuth.listMcpTokens(request.auth!.ownerId),
+        endpoint: mcpOAuth.canonicalResource,
+      }));
+      api.post('/mcp/tokens', async (request, reply) => {
+        const body = mcpTokenCreateSchema.parse(request.body);
+        const created = await mcpOAuth.createMcpToken(request.auth!.ownerId, body, request.id);
+        return reply
+          .header('Cache-Control', 'no-store')
+          .header('Pragma', 'no-cache')
+          .code(201)
+          .send(created);
+      });
+      api.delete('/mcp/tokens/:id', async (request) => {
+        const id = uuidSchema.parse((request.params as { id: string }).id);
+        await mcpOAuth.revokeMcpToken(request.auth!.ownerId, id, request.id);
         return { ok: true };
       });
       api.get('/ws', { websocket: true }, (socket, request) => {

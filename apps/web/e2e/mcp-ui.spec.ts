@@ -183,6 +183,39 @@ async function callTool(
   return parsed;
 }
 
+async function mcpToolStatus(
+  accessToken: string,
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<{ status: number; text: string }> {
+  const response = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${accessToken}`,
+      'mcp-protocol-version': '2026-07-28',
+      'mcp-method': 'tools/call',
+      'mcp-name': tool,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: tool,
+        arguments: args,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': { name: 'ui-e2e', version: '1.0.0' },
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    }),
+  });
+  return { status: response.status, text: await response.text() };
+}
+
 test.describe('MCP task and connection visible in TaskDock UI', () => {
   test.skip(process.env['E2E_REAL'] !== '1', 'real API suite is enabled by E2E_REAL=1');
 
@@ -247,5 +280,91 @@ test.describe('MCP task and connection visible in TaskDock UI', () => {
       body: '{}',
     });
     expect(rejected.status).toBe(401);
+  });
+
+  test('creates default read-only and opt-in read-write MCP dedicated tokens from Settings and revokes them immediately', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const stamp = Date.now();
+    const readName = `E2E Hub read ${stamp}`;
+    const writeName = `E2E Hub write ${stamp}`;
+    const taskTitle = `E2E Hub token task ${stamp}`;
+
+    await page.goto('/login');
+    await page.getByLabel('用户名').fill(username);
+    await page.getByLabel('密码').fill(password);
+    await page.getByRole('button', { name: '登录' }).click();
+    await expect(page.getByRole('button', { name: '搜索任务和备注' })).toBeVisible();
+
+    await page.goto('/settings');
+    const tokenDetails = page.locator('details', { hasText: 'MCP 专用令牌' }).first();
+    await tokenDetails.locator('summary').click();
+    await expect(tokenDetails.getByRole('heading', { name: 'MCP 专用令牌' })).toBeVisible({
+      timeout: 15_000,
+    });
+
+    await tokenDetails.getByLabel('令牌名称').fill(readName);
+    await tokenDetails.getByRole('button', { name: '创建令牌', exact: true }).click();
+    const revealed = tokenDetails.getByLabel('MCP 专用令牌（仅显示一次）');
+    await expect(revealed).toBeVisible();
+    const readToken = await revealed.inputValue();
+    expect(readToken).toMatch(/^tdm_/);
+    await expect(tokenDetails.getByText('令牌只显示这一次', { exact: true })).toBeVisible();
+    await expect(tokenDetails.getByText(readName, { exact: true })).toBeVisible();
+    await expect(tokenDetails.getByText(/只读（tasks:read）/).first()).toBeVisible();
+
+    const readSearch = await mcpToolStatus(readToken, 'search_tasks', {});
+    expect(readSearch.status).toBe(200);
+    const readWrite = await mcpToolStatus(readToken, 'create_task', {
+      title: 'Read-only token must not create this task',
+    });
+    expect(readWrite.status).toBe(403);
+    expect(readWrite.text).toContain('insufficient_scope');
+
+    await tokenDetails.getByLabel('令牌名称').fill(writeName);
+    const writeSwitch = tokenDetails.getByRole('switch', { name: /允许写入/ });
+    await expect(writeSwitch).toHaveAttribute('aria-checked', 'false');
+    await writeSwitch.click();
+    await expect(writeSwitch).toHaveAttribute('aria-checked', 'true');
+    await tokenDetails.getByRole('button', { name: '创建令牌', exact: true }).click();
+    await expect.poll(async () => revealed.inputValue()).toMatch(/^tdm_/);
+    const writeToken = await revealed.inputValue();
+    expect(writeToken).not.toBe(readToken);
+    await expect(tokenDetails.getByText(writeName, { exact: true })).toBeVisible();
+    await expect(tokenDetails.getByText(/读写（tasks:read \+ tasks:write）/).first()).toBeVisible();
+
+    const created = await callTool(writeToken, 'create_task', {
+      title: taskTitle,
+      idempotencyKey: `e2e-hub-token-create-${stamp}`,
+    });
+    expect((created['task'] as { id: string }).id).toBeTruthy();
+
+    await page.goto('/tree');
+    await expect(
+      page.getByRole('button', { name: `打开任务 ${taskTitle}`, exact: true }),
+    ).toBeVisible({ timeout: 15_000 });
+
+    await page.goto('/settings');
+    const tokenDetailsAgain = page.locator('details', { hasText: 'MCP 专用令牌' }).first();
+    await tokenDetailsAgain.locator('summary').click();
+    await expect(tokenDetailsAgain.getByText(readName, { exact: true })).toBeVisible({
+      timeout: 15_000,
+    });
+    const readRow = tokenDetailsAgain.locator('.settings-device-row', { hasText: readName });
+    await readRow.getByRole('button', { name: '撤销', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '撤销 MCP 专用令牌', exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: '撤销', exact: true }).click();
+    await expect(tokenDetailsAgain.getByText(readName, { exact: true })).toHaveCount(0);
+    expect((await mcpToolStatus(readToken, 'search_tasks', {})).status).toBe(401);
+
+    const writeRow = tokenDetailsAgain.locator('.settings-device-row', { hasText: writeName });
+    await writeRow.getByRole('button', { name: '撤销', exact: true }).click();
+    const writeDialog = page.getByRole('dialog', { name: '撤销 MCP 专用令牌', exact: true });
+    await expect(writeDialog).toBeVisible();
+    await writeDialog.getByRole('button', { name: '撤销', exact: true }).click();
+    await expect(tokenDetailsAgain.getByText(writeName, { exact: true })).toHaveCount(0);
+    expect((await mcpToolStatus(writeToken, 'search_tasks', {})).status).toBe(401);
   });
 });

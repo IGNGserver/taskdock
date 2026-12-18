@@ -8,7 +8,8 @@
 - 认证接口按「客户端地址（按 `TRUST_PROXY` 还原）+ 用户名」限流，超限返回 `RATE_LIMITED`（HTTP 429，带 `retryAfterSeconds`）：`/auth/login` 默认 15 分钟 10 次，`/bootstrap` 15 分钟 5 次，`/auth/refresh` 与原生客户端挑战每 60 秒 30 次。登录上限可由 `AUTH_LOGIN_RATE_LIMIT` 调整，供大量用户共享同一出口地址（NAT、企业代理）的部署放宽；生产环境取值大于 1000 时中枢拒绝启动，避免把它变成关闭暴破防护的开关。
 - `TRUST_PROXY=true` 会被拒绝，必须配置明确代理跳数或地址列表，防止伪造转发头绕过限流。本地限流桶有容量上限，饱和时 fail-closed；生产环境配置了 Redis 时认证限流始终 fail-closed；多副本必须配置共享 Redis。`AUTH_RATE_LIMIT_REQUIRE_SHARED=true` 可在其他环境强制该行为，未配置 Redis 的本地回退只适用于单进程部署。
 - 所有 REST/WebSocket 输入通过 Zod 或显式参数校验；写入要求 Idempotency-Key，更新要求 baseVersion。
-- MCP：Streamable HTTP `/mcp` 由内置 OAuth 2.1（授权码 + PKCE S256、DCR、可撤销连接）保护；访问令牌绑定 issuer/audience/连接/scope，默认 scope 最小为 `tasks:read`，写工具需 `tasks:write` 且没有永久删除/批量破坏工具。生产环境 MCP/OAuth 端点只允许 HTTPS origin。连接可在网页端随时撤销并同时失效访问/刷新令牌；公共客户端刷新令牌必须轮换并做重放撤销，机密客户端刷新不轮换以兼容 Persistent Linking。审计表与日志只记录事件/工具/结果/请求 ID，不记录密码、令牌、授权码、客户端密钥、任务标题或笔记/工具参数；授权码、刷新令牌和客户端密钥只存哈希。细节见 [MCP 集成](MCP.md)。
+- MCP：Streamable HTTP `/mcp` 由内置 OAuth 2.1（授权码 + PKCE S256、DCR、可撤销连接）保护；访问令牌绑定 issuer/audience/连接/scope，默认 scope 最小为 `tasks:read`，写工具需 `tasks:write` 且没有永久删除/批量破坏工具。生产环境 MCP/OAuth 端点只允许 HTTPS origin。连接可在网页端随时撤销并同时失效访问/刷新令牌；公共客户端刷新令牌必须轮换并做重放撤销，机密客户端刷新不轮换以兼容 Persistent Linking。审计表与日志只记录事件/工具/结果/请求 ID，不记录密码、令牌、授权码、客户端密钥、任务标题或笔记/工具参数；授权码、刷新令牌和客户端密钥只存哈希。
+- MCP 专用令牌：供私有 MCPHub 等服务端聚合入口使用，由已登录 Owner 在网页设置中显式命名创建，绑定 Owner、可到期、可立即撤销，默认 `tasks:read`，写入需显式选择 `tasks:read tasks:write`。令牌是 `tdm_` 前缀的高熵不透明 bearer 值，只在创建响应中出现一次（`Cache-Control: no-store`）；数据库只保存 SHA-256 哈希，列表、审计和日志不返回明文。专用令牌只在 `/mcp` 作为 Bearer 凭据被接受，不能访问 REST API/网页登录，也不进入 OAuth 授权/刷新端点；普通登录 JWT 同样不能当 MCP 令牌。MCPHub 侧必须把上游令牌只保存在服务端并只开放给对应身份的私有工具入口，不能交给客户端或暴露给其他 Hub 账号；TaskDock 只按令牌绑定的 Owner 隔离数据。细节见 [MCP 集成](MCP.md)。
 - Markdown 原始 HTML、脚本、事件属性和危险 URL scheme 禁止；预览再次 sanitize，外链强制安全打开。
 - Android 生产实现必须接入 Keystore 支持的 Secure Storage；不能写 Web localStorage、普通 Preferences、日志或截图报告。
 

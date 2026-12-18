@@ -4,6 +4,7 @@ import { uuidv7 } from '@devtodo/contracts';
 import type {
   DeviceDto,
   McpConnectionDto,
+  McpTokenDto,
   NoteDto,
   PlacementDto,
   ProjectDto,
@@ -723,6 +724,32 @@ export function listMcpConnections(): Promise<{
 
 export function revokeMcpConnection(id: string): Promise<{ ok: true }> {
   return requestV2<{ ok: true }>(`/mcp/connections/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface CreateMcpTokenInput {
+  name: string;
+  scopes?: Array<'tasks:read' | 'tasks:write'>;
+  expiresInDays?: number;
+}
+
+export function listMcpTokens(): Promise<{ items: McpTokenDto[]; endpoint: string }> {
+  return requestV2<{ items: McpTokenDto[]; endpoint: string }>('/mcp/tokens');
+}
+
+export function createMcpToken(input: CreateMcpTokenInput): Promise<{
+  token: string;
+  item: McpTokenDto;
+}> {
+  return requestV2<{ token: string; item: McpTokenDto }>('/mcp/tokens', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function revokeMcpToken(id: string): Promise<{ ok: true }> {
+  return requestV2<{ ok: true }>(`/mcp/tokens/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
 }

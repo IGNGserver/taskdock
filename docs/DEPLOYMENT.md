@@ -12,7 +12,7 @@ openssl rand -base64 48
 
 填写真实 HTTP 或 HTTPS `APP_ORIGIN`、数据库密码和显式 `CORS_ALLOWED_ORIGINS`。默认应用容器端口为 `48731`，可通过 `TASKDOCK_PORT` 修改；Compose 默认只绑定宿主机 `127.0.0.1`，避免绕过反向代理直接暴露。实际秘密不进入 Git、镜像或日志。
 
-MCP 端点与 OAuth 授权服务器默认启用（`MCP_ENABLED=true`），使用 `APP_ORIGIN` 作为 MCP 公共 origin（可用 `MCP_PUBLIC_ORIGIN` 覆盖，必须是裸 origin）。生产环境必须使用 HTTPS origin，否则 `/mcp`、`/oauth/*` 与 `.well-known` 返回 `503 MCP_REQUIRES_HTTPS`；反向代理需转发这些根路径（现有 `infra/caddy/Caddyfile` 整站代理即可）。MCP 配置、工具语义、安全边界、harness/Gemini 配置和兼容矩阵见 [MCP 集成](MCP.md)。
+MCP 端点与 OAuth 授权服务器默认启用（`MCP_ENABLED=true`），使用 `APP_ORIGIN` 作为 MCP 公共 origin（可用 `MCP_PUBLIC_ORIGIN` 覆盖，必须是裸 origin）。生产环境必须使用 HTTPS origin，否则 `/mcp`、`/oauth/*` 与 `.well-known` 返回 `503 MCP_REQUIRES_HTTPS`；反向代理需转发这些根路径（现有 `infra/caddy/Caddyfile` 整站代理即可）。MCP 专用令牌通过网页端 `设置 → MCP 专用令牌` 创建和管理，不需要额外环境变量；部署升级时需应用 `0015_mcp_access_tokens.sql` 迁移。MCP 配置、工具语义、安全边界、私有 MCPHub 一次配置的适用范围、harness/Gemini 配置和兼容矩阵见 [MCP 集成](MCP.md)。
 
 生产环境必须设置 `DEV_MEMORY_STORE=false`（Compose 已设置），并使用随机的 `BOOTSTRAP_TOKEN`、`ACCESS_TOKEN_SECRET` 和 `REFRESH_TOKEN_PEPPER`。`APP_ORIGIN` 与允许的 CORS origin 必须是完整的 HTTP 或 HTTPS 地址；公网必须使用 HTTPS。需要 Caddy 反向代理时使用 `--profile gateway`，由 Caddy 发布公开入口；只有明确接受明文 HTTP 风险时，才设置 `TASKDOCK_BIND_ADDRESS=0.0.0.0` 直接发布应用端口。使用网关时不要同时让两个服务占用同一个宿主机端口。
 

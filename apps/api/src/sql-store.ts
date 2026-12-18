@@ -34,6 +34,7 @@ import type pg from 'pg';
 import type { SqlDatabase, SqlSession } from '@devtodo/database';
 import type {
   DeviceRecord,
+  McpAccessTokenRecord,
   McpAuditEventRecord,
   McpAuthCodeRecord,
   McpConnectionRecord,
@@ -1025,6 +1026,78 @@ export class SqlStore implements Store {
     );
     await this.revokeMcpRefreshTokensByConnection(id, revokedAt);
     return this.getMcpConnection(id);
+  }
+
+  async createMcpAccessToken(token: McpAccessTokenRecord): Promise<McpAccessTokenRecord> {
+    await this.owner(token.ownerId);
+    await this.query(
+      'INSERT INTO mcp_access_tokens ' +
+        '(id, owner_id, name, scopes, token_hash, expires_at, last_used_at, revoked_at, created_at, updated_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+      [
+        token.id,
+        token.ownerId,
+        token.name,
+        JSON.stringify(token.scopes),
+        token.tokenHash,
+        token.expiresAt,
+        token.lastUsedAt,
+        token.revokedAt,
+        token.createdAt,
+        token.updatedAt,
+      ],
+    );
+    return token;
+  }
+
+  private async loadMcpAccessToken(id: string): Promise<McpAccessTokenRecord | undefined> {
+    const result = await this.query(
+      'SELECT id, owner_id, name, scopes, token_hash, expires_at, last_used_at, revoked_at, created_at, updated_at ' +
+        'FROM mcp_access_tokens WHERE id = $1',
+      [id],
+    );
+    return result.rows[0] ? mcpAccessTokenRecord(result.rows[0]) : undefined;
+  }
+
+  async findMcpAccessTokenByHash(tokenHash: string): Promise<McpAccessTokenRecord | undefined> {
+    const result = await this.query(
+      'SELECT id, owner_id, name, scopes, token_hash, expires_at, last_used_at, revoked_at, created_at, updated_at ' +
+        'FROM mcp_access_tokens WHERE token_hash = $1',
+      [tokenHash],
+    );
+    return result.rows[0] ? mcpAccessTokenRecord(result.rows[0]) : undefined;
+  }
+
+  async listMcpAccessTokens(ownerId: string): Promise<McpAccessTokenRecord[]> {
+    await this.owner(ownerId);
+    const result = await this.query(
+      'SELECT id, owner_id, name, scopes, token_hash, expires_at, last_used_at, revoked_at, created_at, updated_at ' +
+        'FROM mcp_access_tokens WHERE owner_id = $1 ORDER BY created_at DESC, id ASC',
+      [ownerId],
+    );
+    return result.rows.map((row) => mcpAccessTokenRecord(row));
+  }
+
+  async updateMcpAccessTokenLastUsed(id: string, at: string): Promise<void> {
+    await this.query(
+      'UPDATE mcp_access_tokens SET last_used_at = $2, updated_at = $2 WHERE id = $1 AND revoked_at IS NULL',
+      [id, at],
+    );
+  }
+
+  async revokeMcpAccessToken(
+    ownerId: string,
+    id: string,
+    revokedAt: string,
+  ): Promise<McpAccessTokenRecord> {
+    const existing = await this.loadMcpAccessToken(id);
+    if (!existing || existing.ownerId !== ownerId)
+      throw new DomainError('ENTITY_NOT_FOUND', 'MCP 令牌不存在');
+    await this.query(
+      'UPDATE mcp_access_tokens SET revoked_at = COALESCE(revoked_at, $2), updated_at = COALESCE(revoked_at, $2) WHERE id = $1',
+      [id, revokedAt],
+    );
+    return (await this.loadMcpAccessToken(id))!;
   }
 
   async createMcpAuthCode(code: McpAuthCodeRecord): Promise<McpAuthCodeRecord> {
@@ -3336,6 +3409,21 @@ function mcpConnectionRecord(row: Row): McpConnectionRecord {
     updatedAt: iso(row.updated_at),
     lastUsedAt: nullableIso(row.last_used_at),
     revokedAt: nullableIso(row.revoked_at),
+  };
+}
+
+function mcpAccessTokenRecord(row: Row): McpAccessTokenRecord {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    name: String(row.name),
+    scopes: mcpJsonStringArray(row.scopes),
+    tokenHash: String(row.token_hash),
+    expiresAt: iso(row.expires_at),
+    lastUsedAt: nullableIso(row.last_used_at),
+    revokedAt: nullableIso(row.revoked_at),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
   };
 }
 

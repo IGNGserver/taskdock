@@ -1,6 +1,7 @@
 import type {
   FolderDto,
   McpConnectionDto,
+  McpTokenDto,
   PlacementDto,
   TaskStatus,
   TimePointDto,
@@ -74,8 +75,10 @@ import {
   getConfiguredHubOrigin,
   isNativeClient,
   isNativeMobileClient,
+  createMcpToken,
   listDevices,
   listMcpConnections,
+  listMcpTokens,
   loadConfiguredHubOrigin,
   normalizeHubOrigin,
   mutationV2,
@@ -83,6 +86,7 @@ import {
   requestV2,
   revokeDevice,
   revokeMcpConnection,
+  revokeMcpToken,
   setHubOrigin,
   testHubConnection,
   type DeviceSummary,
@@ -121,6 +125,7 @@ import {
   SearchBar,
   Select,
   Snackbar,
+  Switch,
   TaskRowAction,
   TaskStatusControl,
   TextArea,
@@ -3515,6 +3520,7 @@ function SettingsPage() {
   const [error, setError] = useState('');
   const [accountSecurityOpened, setAccountSecurityOpened] = useState(false);
   const [mcpConnectionsOpened, setMcpConnectionsOpened] = useState(false);
+  const [mcpTokensOpened, setMcpTokensOpened] = useState(false);
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!auth.settings) return;
@@ -3642,6 +3648,17 @@ function SettingsPage() {
       >
         {mcpConnectionsOpened ? <McpConnectionsSection /> : null}
       </Disclosure>
+      <Disclosure
+        className="m3e-disclosure--settings-account"
+        title="MCP 专用令牌"
+        description="为 NAS MCPHub 私有入口配置一次，多 harness 复用"
+        leading={<Plug size={18} />}
+        onOpenChange={(open) => {
+          if (open) setMcpTokensOpened(true);
+        }}
+      >
+        {mcpTokensOpened ? <McpTokensSection /> : null}
+      </Disclosure>
     </div>
   );
 }
@@ -3723,6 +3740,205 @@ function McpConnectionsSection() {
           setConnections((current) =>
             current.filter((connection) => connection.id !== connectionToRevoke.id),
           );
+        }}
+      />
+    </div>
+  );
+}
+
+function mcpTokenScopeLabel(scopes: string[]): string {
+  return scopes.includes('tasks:write') ? '读写（tasks:read + tasks:write）' : '只读（tasks:read）';
+}
+
+function McpTokensSection() {
+  const [tokens, setTokens] = useState<McpTokenDto[]>([]);
+  const [endpoint, setEndpoint] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [name, setName] = useState('');
+  const [expiryDays, setExpiryDays] = useState('90');
+  const [allowWrite, setAllowWrite] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState<{ token: string; item: McpTokenDto } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [tokenToRevoke, setTokenToRevoke] = useState<McpTokenDto | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await listMcpTokens();
+      setTokens(result.items);
+      setEndpoint(result.endpoint);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof ApiError ? cause.message : '无法加载 MCP 专用令牌');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError('请填写令牌名称');
+      return;
+    }
+    setCreating(true);
+    setError('');
+    try {
+      const result = await createMcpToken({
+        name: trimmed,
+        scopes: allowWrite ? ['tasks:read', 'tasks:write'] : ['tasks:read'],
+        expiresInDays: Number(expiryDays),
+      });
+      setCreated(result);
+      setTokens((current) => [result.item, ...current]);
+      setName('');
+      setAllowWrite(false);
+      setCopied(false);
+    } catch (cause) {
+      setError(cause instanceof ApiError ? cause.message : '创建 MCP 专用令牌失败');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const copyToken = async () => {
+    if (!created) return;
+    try {
+      await navigator.clipboard.writeText(created.token);
+      setCopied(true);
+      setError('');
+    } catch {
+      setCopied(false);
+      setError('无法自动复制，请手动选择令牌文本');
+    }
+  };
+
+  const activeTokens = tokens.filter((token) => !token.revokedAt);
+  return (
+    <div className="settings-section">
+      <h2>MCP 专用令牌</h2>
+      <p className="field-help">
+        用于 NAS MCPHub 等私有聚合入口的服务端上游配置：在 TaskDock
+        创建一次，只授权给对应身份的私有工具入口，再由 Hub 复用给多个 harness，不要开放给其他 Hub
+        账号。令牌只显示一次，TaskDock 只保存哈希；请只填入 Hub
+        服务端配置，不要交给客户端或写入共享配置。默认只读，按需显式开启写入。
+      </p>
+      <p className="field-help">
+        只对任务 MCP 端点有效，不等同于 TaskDock 登录令牌。云端聊天（例如 Gemini）继续直接走
+        OAuth，不使用这里的令牌。
+      </p>
+      {endpoint ? (
+        <p className="field-help">
+          MCP 地址：<code>{endpoint}</code>
+        </p>
+      ) : null}
+      <form className="settings-mcp-token-form" onSubmit={submit}>
+        <TextField
+          label="令牌名称"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          maxLength={120}
+          required
+          helperText="用于区分用途，例如 NAS MCPHub"
+        />
+        <Select
+          label="有效期"
+          value={expiryDays}
+          onChange={setExpiryDays}
+          options={[
+            { value: '30', label: '30 天' },
+            { value: '90', label: '90 天' },
+            { value: '180', label: '180 天' },
+            { value: '365', label: '365 天' },
+          ]}
+        />
+        <Switch
+          label="允许写入（tasks:read + tasks:write）"
+          checked={allowWrite}
+          onChange={setAllowWrite}
+          helperText="关闭时仅 tasks:read 只读；开启后可创建和修改任务，仍没有删除工具。"
+        />
+        <div className="settings-actions">
+          <Button variant="filled" type="submit" disabled={creating}>
+            {creating ? '创建中…' : '创建令牌'}
+          </Button>
+        </div>
+      </form>
+      {error && <Alert tone="error">{error}</Alert>}
+      {created ? (
+        <div className="settings-mcp-token-reveal">
+          <Alert tone="warning" title="令牌只显示这一次">
+            请立即复制并填入 MCPHub 的 TaskDock 上游配置；离开本页后无法再次查看。
+          </Alert>
+          <TextField
+            label="MCP 专用令牌（仅显示一次）"
+            value={created.token}
+            readOnly
+            onFocus={(event) => event.currentTarget.select()}
+            helperText={`${created.item.name} · ${mcpTokenScopeLabel(created.item.scopes)} · 到期 ${formatDeviceTime(created.item.expiresAt)}`}
+          />
+          <div className="settings-actions">
+            <Button
+              variant="tonal"
+              leadingIcon={<Copy size={16} />}
+              onClick={() => void copyToken()}
+            >
+              {copied ? '已复制' : '复制令牌'}
+            </Button>
+            <Button variant="text" onClick={() => setCreated(null)}>
+              我已保存
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      {loading ? (
+        <LoadingState label="正在加载 MCP 专用令牌…" />
+      ) : activeTokens.length === 0 ? (
+        <p className="field-help">还没有 MCP 专用令牌。</p>
+      ) : (
+        <div className="settings-device-list">
+          {activeTokens.map((token) => {
+            const expired = new Date(token.expiresAt).getTime() <= Date.now();
+            return (
+              <div className="settings-device-row" key={token.id}>
+                <div className="settings-device-row__identity">
+                  <strong>{token.name}</strong>
+                  <span className="field-help">
+                    {mcpTokenScopeLabel(token.scopes)} ·{' '}
+                    {expired ? '已过期' : `到期 ${formatDeviceTime(token.expiresAt)}`} · 最近使用{' '}
+                    {token.lastUsedAt ? formatDeviceTime(token.lastUsedAt) : '从未'}
+                  </span>
+                </div>
+                <Button variant="text" onClick={() => setTokenToRevoke(token)}>
+                  撤销
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <ConfirmDialog
+        open={tokenToRevoke !== null}
+        title="撤销 MCP 专用令牌"
+        description={
+          tokenToRevoke
+            ? `“${tokenToRevoke.name}”将立即失效，MCPHub 及其所有复用该令牌的客户端会失去访问权限，需要更新令牌后才能恢复。`
+            : ''
+        }
+        confirmLabel="撤销"
+        onClose={() => setTokenToRevoke(null)}
+        onConfirm={async () => {
+          if (!tokenToRevoke) return;
+          await revokeMcpToken(tokenToRevoke.id);
+          if (created?.item.id === tokenToRevoke.id) setCreated(null);
+          setTokens((current) => current.filter((token) => token.id !== tokenToRevoke.id));
         }}
       />
     </div>

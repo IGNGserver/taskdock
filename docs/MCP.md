@@ -3,7 +3,8 @@
 TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找、查看、新建、编辑、安排、完成/重开自己的任务。同一套工具层同时服务于：
 
 - 远程 Streamable HTTP MCP：`https://<TaskDock>/mcp`，给支持自定义远程 MCP 的网页聊天（明确目标：Gemini 网页版）与支持远程 OAuth 的本地 harness；
-- 本地 stdio MCP：`taskdock-mcp` CLI 作为 stdio ↔ TaskDock 远程 MCP 的桥接器，覆盖只支持 stdio 的本地 harness。
+- 本地 stdio MCP：`taskdock-mcp` CLI 作为 stdio ↔ TaskDock 远程 MCP 的桥接器，覆盖只支持 stdio 的本地 harness；
+- 私有 MCPHub 上游：在 TaskDock 创建命名、可到期可撤销的 MCP 专用令牌，由 NAS 上的私有 MCPHub 服务端保存一次，供能连 Hub 且拥有对应私有 Hub 身份的多个 harness 复用；云端聊天仍直接走 OAuth。
 
 任务写入复用 TaskDock v2 的领域语义、Owner 隔离、mutation receipt 幂等和 change feed：MCP 新建/修改的任务会出现在 TaskDock 网页与 Android 的同步数据里，不另开一套数据路径。
 
@@ -12,9 +13,10 @@ TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找
 ```
 本地 stdio harness ──stdio──▶ apps/mcp CLI 桥接器 ──Streamable HTTP + OAuth──┐
 远程 MCP harness / Gemini 网页 ──────────── Streamable HTTP + OAuth ────────┤
+多个本地 harness ──各自 Hub 身份──▶ 私有 MCPHub 入口 ──Streamable HTTP + 专用令牌──┤
                                                                             ▼
                                                               TaskDock Fastify `/mcp`
-                                                                  │ 校验范围/连接
+                                                                  │ 校验范围/连接或专用令牌
                                                                   ▼
                                                     `@devtodo/mcp` 工具层（共享）
                                                                   │ TreeMcpBackend
@@ -26,9 +28,9 @@ TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找
 ```
 
 - `packages/mcp`（`@devtodo/mcp`）：工具定义、Zod 严格参数校验、scope 标注、幂等 mutation 生成，以及只依赖 Owner 参数的 `TaskDockMcpBackend` 端口。
-- `apps/api/src/mcp/`：Fastify 路由、OAuth 2.1 授权服务器、JWT 访问令牌验证、连接管理，以及把 `TaskDockMcpBackend` 适配到 `V2TreeStore` 的实现。
+- `apps/api/src/mcp/`：Fastify 路由、OAuth 2.1 授权服务器、JWT 访问令牌与 MCP 专用令牌验证、连接/令牌管理，以及把 `TaskDockMcpBackend` 适配到 `V2TreeStore` 的实现。
 - `apps/mcp`（`@devtodo/mcp-cli`，bin `taskdock-mcp`）：本地 OAuth 登录（PKCE + 本机回环回调）、0600 配置存储、自动刷新令牌和 stdio 桥接。
-- `apps/api/src/store.ts` / `sql-store.ts` + `packages/database/migrations/{postgres,mysql}/0014_mcp_oauth.sql`：OAuth 客户端、连接、授权码、刷新令牌与脱敏审计事件。
+- `apps/api/src/store.ts` / `sql-store.ts` + `packages/database/migrations/{postgres,mysql}/0014_mcp_oauth.sql`、`0015_mcp_access_tokens.sql`：OAuth 客户端、连接、授权码、刷新令牌、MCP 专用令牌哈希与脱敏审计事件。
 
 ## 工具与 TaskDock v2 语义
 
@@ -74,12 +76,12 @@ TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找
   - 公共客户端（`token_endpoint_auth_method=none`）：按 MCP 安全要求每次刷新轮换刷新令牌；旧刷新令牌被重放时撤销该连接及其全部令牌。
   - 机密客户端（`client_secret_basic`/`client_secret_post`）：刷新时返回同一刷新令牌并延长过期时间（Google Persistent Linking 推荐做法）。
 - `POST /oauth/revoke`：RFC 7009，校验客户端归属；撤销刷新令牌或访问令牌所属连接，随后旧访问令牌与刷新令牌立即失效。
-- `/mcp` 资源端点：只接受本服务签发的 MCP 访问令牌（普通 TaskDock 登录 JWT 因 `tokenType` 不同不能互相冒用）；缺失/无效令牌返回 401 并带 `WWW-Authenticate: Bearer ... resource_metadata`；令牌缺少工具所需 scope 时返回 403 `insufficient_scope` 并带 `scope` 与 `resource_metadata`。按 MCP 官方 TypeScript SDK 的 `createMcpHandler` 提供 Streamable HTTP，同时支持 2026-07-28 逐请求元数据模式和 2025 时代 `initialize` 的 legacy 无状态回退。带 `Origin` 头时必须命中 `APP_ORIGIN`/`MCP_PUBLIC_ORIGIN`/`CORS_ALLOWED_ORIGINS` 之一，否则 403。
+- `/mcp` 资源端点：接受本服务签发的 OAuth MCP 访问令牌，或下文所述的 MCP 专用令牌；普通 TaskDock 登录 JWT 因 `tokenType` 不同不能互相冒用。缺失/无效令牌返回 401 并带 `WWW-Authenticate: Bearer ... resource_metadata`；令牌缺少工具所需 scope 时返回 403 `insufficient_scope` 并带 `scope` 与 `resource_metadata`。按 MCP 官方 TypeScript SDK 的 `createMcpHandler` 提供 Streamable HTTP，同时支持 2026-07-28 逐请求元数据模式和 2025 时代 `initialize` 的 legacy 无状态回退。带 `Origin` 头时必须命中 `APP_ORIGIN`/`MCP_PUBLIC_ORIGIN`/`CORS_ALLOWED_ORIGINS` 之一，否则 403。
 - **HTTPS 要求**：生产环境（`NODE_ENV=production`）如果 `MCP_PUBLIC_ORIGIN`/`APP_ORIGIN` 不是 HTTPS，所有 MCP/OAuth/`.well-known` 路由返回 503 `MCP_REQUIRES_HTTPS`，不会降级到明文；开发/本机回环 HTTP 可用于测试。反向代理必须把 `/.well-known/`、`/oauth/`、`/mcp` 原样转发到 API（现有 `infra/caddy/Caddyfile` 是整站代理，满足）。
 - **scope 最少权限**：`tasks:read` 只允许 4 个只读工具，`tasks:write` 只允许写工具。客户端省略 `scope` 时默认只授权 `tasks:read`（不会默默授予写权限）。写工具没有删除能力。
 - **连接撤销**：TaskDock 网页端 `设置 → MCP 连接` 显示当前账户的活跃连接、客户端名、scope、最近使用时间与 MCP 地址，并可撤销；对应接口 `GET /api/v2/mcp/connections`（返回 `{items, endpoint}`）和 `DELETE /api/v2/mcp/connections/:id`（用普通网页登录令牌鉴权，只允许操作当前 Owner 的连接）。撤销同时失效该连接的访问令牌和全部刷新令牌。Gemini 侧也可在 Connected Apps 设置中断开/取消链接。
 - **审计**：`mcp_audit_events` 只记录 `owner_id`、`client_id`、`connection_id`、事件名（如 `oauth.authorization_approved`、`oauth.token_issued`、`oauth.connection_revoked`、`mcp.tool_call`）、工具名、结果、请求 ID 与时间；不记录密码、授权码、访问/刷新令牌、客户端密钥、任务标题、笔记正文、工具参数或工具返回值。结构化日志同样只输出这些字段；URL 日志脱敏额外覆盖 `code`/`client_secret`/`password`。敏感凭据只存哈希，令牌和授权码不出现在日志/审计/数据库明文中。
-- **账户隔离**：所有连接绑定创建它的 Owner；工具后端每个方法都显式接收该 Owner 并走现有 Owner-scoped 查询/写入，不同账户看不到、改不了对方的任务/文件夹/安排。TaskDock 是单 Owner 产品，但这一隔离在存储和适配层按多 Owner 正确实现并有测试覆盖。
+- **账户隔离**：所有连接绑定创建它的 Owner；工具后端每个方法都显式接收该 Owner 并走现有 Owner-scoped 查询/写入，不同账户看不到、改不了对方的任务/文件夹/安排。TaskDock 是单 Owner 产品，但这一隔离在存储和适配层按多 Owner 正确实现并有测试覆盖。MCP 专用令牌同样绑定 Owner，见下一节。
 
 ### 环境变量
 
@@ -91,6 +93,8 @@ TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找
 | `MCP_REFRESH_TOKEN_TTL_DAYS`                                                                                                                                      | `30`         | 刷新令牌滑动有效期（1–3650）                                                                         |
 | `MCP_ENABLED`、`MCP_PUBLIC_ORIGIN` 与两个 TTL 变量已透传到 `compose.yaml`、`compose.mysql.yaml`、`compose.external-db.yaml` 的 `app`/`migrate`/`bootstrap` 环境。 |
 
+MCP 专用令牌不新增环境变量；有效期在创建时限制为 1–365 天（默认 90 天），创建/撤销与 scope 选择都在 TaskDock 网页设置中完成。
+
 CORS：远程 MCP 客户端通常由服务端发起请求，不需要浏览器 CORS；如果使用浏览器内 MCP 客户端，请把其 origin 加入 `CORS_ALLOWED_ORIGINS`。`/.well-known` 元数据响应带 `Access-Control-Allow-Origin: *` 以便发现。
 
 ### 数据库迁移
@@ -98,6 +102,37 @@ CORS：远程 MCP 客户端通常由服务端发起请求，不需要浏览器 C
 - PostgreSQL：`packages/database/migrations/postgres/0014_mcp_oauth.sql`，只新增 `mcp_oauth_clients`、`mcp_connections`、`mcp_auth_codes`、`mcp_refresh_tokens`、`mcp_audit_events` 五张表与索引，不改动任务/笔记/时间点/安排/流程存量表，不需要回填存量数据。
 - MySQL：`packages/database/migrations/mysql/0014_mcp_oauth.sql`，同名表，`JSON` 替代 `jsonb`、`DATETIME(6)` 替代 `TIMESTAMPTZ`、UUID 用 `CHAR(36)`，外键与索引与 PostgreSQL 对齐。注意 MySQL 的合并基线仍是 `0013_baseline.sql`，新迁移以编号 `0014` 单独追加，已有 MySQL 实例可增量执行；新空库会依次执行 0013 基线与 0014。
 - 迁移测试的基线识别改为按 `baseline` 文件名定位，避免新增后续版本时误把第一个文件名当基线；PostgreSQL/MySQL 表集合与后续版本集合仍做一致性检查。
+- `0015_mcp_access_tokens.sql`（PostgreSQL/MySQL 同名文件）：只新增 `mcp_access_tokens` 表及索引，包含 `owner_id` 外键、`name`、`scopes`、唯一 `token_hash`、`expires_at`、`last_used_at`、`revoked_at` 与创建/更新时间；不修改 0014 的 OAuth 表或任务/笔记/时间点/安排等存量表，不需要回填数据。MySQL 继续以 `0013_baseline.sql` 为基线按 0014、0015 增量执行；已有实例升级时先备份数据库并执行迁移（应用启动的 migrate 流程会应用），再启动包含本功能的应用镜像。
+
+## 私有 MCPHub：一次配置、多 harness 复用
+
+除逐客户端的 OAuth 与外层 stdio 桥接外，TaskDock 支持在网页端 `设置 → MCP 专用令牌` 创建命名、可到期、可撤销、绑定当前 Owner 的 MCP 专用令牌，用于 NAS 上私有 MCPHub 这类聚合服务的**服务端上游配置**。
+
+- 令牌是 `tdm_` 前缀的高熵不透明 bearer 令牌，只在创建响应的 `token` 字段返回一次；创建响应带 `Cache-Control: no-store`。数据库 `mcp_access_tokens` 只存 SHA-256 哈希；列表 API 只返回名称、scope、创建/到期/最近使用/撤销时间，不返回令牌或哈希。日志、审计和错误响应不包含令牌。遗失后只能新建并替换。
+- 默认 scope 为 `tasks:read`；创建时显式选择写入后为 `tasks:read tasks:write`。不接受只写、未知 scope 或未声明的额外字段。有效期 1–365 天，默认 90 天；到期或被撤销后，下一个 `/mcp` 请求立即返回 401（每次请求都检查当前记录，不做旧令牌缓存）。创建、撤销对应审计事件 `mcp.token_created`、`mcp.token_revoked`，工具调用仍记 `mcp.tool_call`，不包含凭据和任务内容。
+- 令牌只对 `/mcp` 有效：普通 TaskDock 登录 JWT 不能用于 `/mcp`，专用令牌也不能访问 REST API/令牌管理接口。现有 OAuth JWT 与专用令牌都只接受在同一个 `/mcp` 资源端点；OAuth 元数据、DCR、PKCE、刷新/撤销和 stdio 桥接行为不变。HTTPS 边界不变：生产环境 MCP origin 非 HTTPS 时 `/mcp` 仍返回 503 `MCP_REQUIRES_HTTPS`。
+- 管理接口（需要普通网页登录令牌，只操作当前 Owner 的记录）：`GET /api/v2/mcp/tokens` 返回 `{items, endpoint}`；`POST /api/v2/mcp/tokens` body `{name, scopes?, expiresInDays?}` 返回 201 `{token, item}`；`DELETE /api/v2/mcp/tokens/:id` 立即撤销。其他 TaskDock 账户不可见、也不能列出或撤销。工具清单不变，不新增删除工具。
+
+### NAS 上配置一次（适用范围）
+
+“NAS 上配置一次”指把 TaskDock 作为**已有私有 MCPHub 的一个上游**配置一次，供已经连上该 Hub 的多个本地 harness 复用：
+
+1. 在 TaskDock 网页端 `设置 → MCP 专用令牌` 创建令牌（建议明确命名如 `NAS MCPHub`，按需开启 `tasks:read + tasks:write`），复制一次性显示的令牌。
+2. 在 MCPHub 服务端的 TaskDock 上游配置中填入 TaskDock `/mcp` 地址，并设置 `Authorization: Bearer <TaskDock 专用令牌>`。令牌只保存在 Hub 服务端配置/密钥存储中，**不要**写入 DSH/Codex/OpenCode 等客户端配置、仓库、聊天或共享文档。
+3. 在 MCPHub 中把 TaskDock 上游/工具只开放给**对应身份的私有工具入口**（或等价地只授权给该 Hub 身份/私有组），不要发布给其他 Hub 账号或公开入口。Hub 自己负责 Hub 账号认证与权限；TaskDock 令牌只绑定 TaskDock Owner，无法识别 Hub 账号。若别的 Hub 账号能用这个入口，它会以该 TaskDock 令牌对应 Owner 的身份访问 TaskDock 数据，所以必须在 Hub 侧限制。
+4. 各 harness 不配置 TaskDock 地址或令牌，只用各自正常的 MCPHub 连接/身份；配置完成后需要**刷新工具列表**（重连 MCP、重开会话或使用客户端的 refresh/reload 工具列表；已缓存的工具列表可能不会自动发现新上游）。测试/验证时确认客户端工具列表里出现 `search_tasks` 等 TaskDock 工具。
+5. 到期前在 TaskDock 创建新令牌，先更新 MCPHub 上游配置并确认工具可用，再撤销旧令牌；需要整体收回时直接撤销，Hub 及其所有复用该令牌的 harness 下一次 `/mcp` 请求立即 401，直到 Hub 换用新令牌。MCPHub 客户端只接触 Hub 自己的身份/凭据，不会拿到 TaskDock 上游令牌。
+
+适用范围限制：
+
+- 只适用于**能连接到该 MCPHub**、并且使用**对应私有 Hub 身份**的客户端；不能连 Hub、没有对应私有身份或被 Hub 明确排除的客户端不适用。
+- 不改变云端聊天：Gemini 网页版等**云端聊天继续直接 OAuth 连接 TaskDock `/mcp`**（见下文 Gemini 章节），不要把 TaskDock 专用令牌或私有 Hub 地址交给云端聊天。
+- 现有直接 OAuth 的本地 harness 和 `taskdock-mcp` stdio 桥接继续可用，不需要迁移；专用令牌不自动刷新，也不用于 `/oauth/*`、REST API 或网页登录。
+- 真实 NAS MCPHub 的配置字段、私有入口/分组名称和 UI 以其版本为准；本仓库不修改 NAS 或 MCPHub，也未连接真实 Hub 验证。兼容性矩阵中的模拟 Hub 仅验证“Hub 服务端持有上游令牌、按身份限制入口、客户端拿不到上游令牌”的契约。
+
+### 测试方案（私有 Hub 身份与多 harness）
+
+自动化测试 `apps/api/test/mcp-tokens.test.ts` 使用本地模拟私有 Hub：Hub 只接受对应 Hub 身份令牌（其他 Hub 身份 401，且不转发到 TaskDock），服务端保存 TaskDock 专用令牌并代理 `/mcp`，不把上游令牌返回给客户端。两个独立 MCP SDK 连接（2026-07-28 逐请求协议与 2025 legacy `initialize`）使用同一个 Hub 私有身份，分别代表两个 harness，经该 Hub 完成 `tools/list`、创建和搜索同一 Owner 的任务。测试同时断言响应头和响应体都不包含 TaskDock 上游令牌。真实 DSH/Codex/OpenCode 和真实 MCPHub 未在本任务中启动（按要求不连接生产/不改 NAS）；上线前应在隔离测试 Hub 中按上述步骤复核各客户端的工具刷新和权限分组。
 
 ## 本地 stdio 桥接 CLI
 
@@ -244,21 +279,23 @@ Codex 的 `~/.codex/config.toml` 或受信任项目的 `.codex/config.toml` 均�
 - **规范/文档核对**：按官方规范、元数据或本机安装的 harness 文档/schema 核对，但未实际运行该客户端。
 - **待实测**：缺少授权账户或 HTTPS/数据库环境，未运行；不得当成已通过。
 
-| 目标                                                        | 传输与版本                                                                                                                        | 授权                            | 验证方式                                                                                                                                                                                                           | 状态                           |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
-| 任务 MCP 服务器 + 官方 `@modelcontextprotocol/client` 2.5.0 | Streamable HTTP，2026-07-28 逐请求模式                                                                                            | OAuth 2.1 授权码 + PKCE         | `apps/api/test/mcp.test.ts` 使用官方 SDK 客户端连接并调用工具                                                                                                                                                      | 实测通过                       |
-| 同一服务器 + 官方客户端                                     | Streamable HTTP，2025 时代 `initialize` legacy 回退                                                                               | 同上                            | 同上，`versionNegotiation: legacy`                                                                                                                                                                                 | 实测通过                       |
-| `taskdock-mcp` stdio 桥接 + 官方 `StdioClientTransport`     | stdio 本地，modern 与 legacy 两种本地客户端都覆盖                                                                                 | 登录时 OAuth 2.1 + 令牌自动刷新 | `apps/api/test/mcp-cli.test.ts` 启动真实 CLI 进程并走完浏览器登录页、令牌刷新、stdio `tools/list`/`tools/call`                                                                                                     | 实测通过                       |
-| OAuth 2.1 安全行为                                          | DCR、登录/同意页面、PKCE、授权码一次性、刷新轮换与重放撤销、机密客户端稳定刷新、scope 拒绝、连接撤销、Origin 拒绝、生产 HTTP 拒绝 | —                               | `apps/api/test/mcp.test.ts`                                                                                                                                                                                        | 实测通过                       |
-| 任务级数据可见性与幂等                                      | 通过 MCP 创建/编辑/完成/重开/笔记/步骤/安排/移动                                                                                  | —                               | 同一测试用普通 TaskDock REST `/api/v2/tasks` 验证任务/状态/笔记同步可见、同 `idempotencyKey` 重试不重复创建                                                                                                        | 实测通过                       |
-| 跨账户隔离与审计脱敏                                        | 两个合成 Owner                                                                                                                    | —                               | 同一测试验证搜索/读取/写入隔离，审计记录不含令牌/授权码/密码/任务标题/笔记正文                                                                                                                                     | 实测通过                       |
-| TaskDock Web 设置页 MCP 连接管理                            | React UI + API                                                                                                                    | TaskDock 网页登录               | `pnpm --filter @devtodo/web typecheck` 通过；`apps/web/e2e/mcp-ui.spec.ts`（`E2E_REAL=1`）在真实 API + Web dev + Chromium 中验证 MCP 创建的任务/备注出现在目录与任务详情、设置页显示连接并可撤销、撤销后旧令牌 401 | 实测通过（Chromium）           |
-| DSH（`@deepseek-ai/dsh-mcp-client`）                        | 计划 stdio 桥接                                                                                                                   | 外部 `taskdock-mcp login`       | 对照本机安装的 DSH config-catalog schema 核对字段；未启动 DSH 模型会话                                                                                                                                             | 配置已核对；harness 实测待做   |
-| Codex（`~/.codex/config.toml`）                             | 远程 OAuth 或 stdio 桥接                                                                                                          | OAuth / 外部 CLI                | 对照官方 Codex MCP 文档核对 `mcp_servers` 字段；本机 shell 无 codex 可执行文件，未运行                                                                                                                             | 配置按文档核对；实测待做       |
-| OpenCode 1.18.18                                            | 远程 OAuth 或 local stdio                                                                                                         | OAuth 默认                      | 对照安装的 `opencode mcp add --help` 与官方 V2 文档核对 `mcp.servers`；未在 OpenCode 内完成登录调用                                                                                                                | 配置已核对；实测待做           |
-| Gemini 网页版                                               | Streamable HTTP + PKCE 授权码                                                                                                     | OAuth 2.1 / DCR                 | 对照官方帮助与 OAuth 2.1 指南核对元数据/端点；未连接真实 Gemini 账户或公网 HTTPS                                                                                                                                   | 待实测（不能宣称通过）         |
-| PostgreSQL / MySQL 运行期迁移与 SQL 后端                    | 0014_mcp_oauth.sql 与 SqlStore                                                                                                    | OAuth 2.1                       | `packages/database/test` 静态测试通过；另在隔离 PostgreSQL 18.6 与 MySQL 8.4 容器中执行迁移，并用 SQL 后端跑通 OAuth 登录、MCP 创建/搜索任务、刷新轮换与重放撤销、审计、维护清理（临时脚本）                       | 实测通过（隔离容器）           |
-| 生产 HTTPS 终止                                             | Caddy/外部网关                                                                                                                    | —                               | 用 Fastify `inject` 验证 HTTPS origin 的元数据与 HTTP 生产 503；未起公网隧道或真实证书网关                                                                                                                         | 配置逻辑已验证；部署环境待实测 |
+| 目标                                                                                                | 传输与版本                                                                                                                        | 授权                                                      | 验证方式                                                                                                                                                                                                           | 状态                                  |
+| --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
+| 任务 MCP 服务器 + 官方 `@modelcontextprotocol/client` 2.5.0                                         | Streamable HTTP，2026-07-28 逐请求模式                                                                                            | OAuth 2.1 授权码 + PKCE                                   | `apps/api/test/mcp.test.ts` 使用官方 SDK 客户端连接并调用工具                                                                                                                                                      | 实测通过                              |
+| 同一服务器 + 官方客户端                                                                             | Streamable HTTP，2025 时代 `initialize` legacy 回退                                                                               | 同上                                                      | 同上，`versionNegotiation: legacy`                                                                                                                                                                                 | 实测通过                              |
+| `taskdock-mcp` stdio 桥接 + 官方 `StdioClientTransport`                                             | stdio 本地，modern 与 legacy 两种本地客户端都覆盖                                                                                 | 登录时 OAuth 2.1 + 令牌自动刷新                           | `apps/api/test/mcp-cli.test.ts` 启动真实 CLI 进程并走完浏览器登录页、令牌刷新、stdio `tools/list`/`tools/call`                                                                                                     | 实测通过                              |
+| OAuth 2.1 安全行为                                                                                  | DCR、登录/同意页面、PKCE、授权码一次性、刷新轮换与重放撤销、机密客户端稳定刷新、scope 拒绝、连接撤销、Origin 拒绝、生产 HTTP 拒绝 | —                                                         | `apps/api/test/mcp.test.ts`                                                                                                                                                                                        | 实测通过                              |
+| 任务级数据可见性与幂等                                                                              | 通过 MCP 创建/编辑/完成/重开/笔记/步骤/安排/移动                                                                                  | —                                                         | 同一测试用普通 TaskDock REST `/api/v2/tasks` 验证任务/状态/笔记同步可见、同 `idempotencyKey` 重试不重复创建                                                                                                        | 实测通过                              |
+| 跨账户隔离与审计脱敏                                                                                | 两个合成 Owner                                                                                                                    | —                                                         | 同一测试验证搜索/读取/写入隔离，审计记录不含令牌/授权码/密码/任务标题/笔记正文                                                                                                                                     | 实测通过                              |
+| TaskDock Web 设置页 MCP 连接管理                                                                    | React UI + API                                                                                                                    | TaskDock 网页登录                                         | `pnpm --filter @devtodo/web typecheck` 通过；`apps/web/e2e/mcp-ui.spec.ts`（`E2E_REAL=1`）在真实 API + Web dev + Chromium 中验证 MCP 创建的任务/备注出现在目录与任务详情、设置页显示连接并可撤销、撤销后旧令牌 401 | 实测通过（Chromium）                  |
+| MCP 专用令牌（只读默认、显式读写、跨 Owner 不可见/不可撤销、过期/撤销立即 401、哈希存储与日志脱敏） | Streamable HTTP `/mcp`，2026-07-28 与 legacy 两种客户端                                                                           | 普通网页登录创建/撤销，专用 Bearer 令牌访问 `/mcp`        | `apps/api/test/mcp-tokens.test.ts`、`apps/api/test/mcp.test.ts`（旧 OAuth 回归）、`apps/web/e2e/mcp-ui.spec.ts`（设置页创建/撤销）                                                                                 | 实测通过                              |
+| 私有 MCPHub 身份复用                                                                                | 模拟 Hub 只接受对应 Hub 身份，两个独立协议连接（2026-07-28 与 legacy）经同一 Hub 身份访问 `/mcp`                                  | Hub 身份由模拟 Hub 校验；TaskDock 专用令牌仅存 Hub 服务端 | 同一 `apps/api/test/mcp-tokens.test.ts`；真实 NAS MCPHub、DSH/Codex/OpenCode 未启动                                                                                                                                | 模拟契约通过；真实 Hub/harness 待实测 |
+| DSH（`@deepseek-ai/dsh-mcp-client`）                                                                | 计划 stdio 桥接                                                                                                                   | 外部 `taskdock-mcp login`                                 | 对照本机安装的 DSH config-catalog schema 核对字段；未启动 DSH 模型会话                                                                                                                                             | 配置已核对；harness 实测待做          |
+| Codex（`~/.codex/config.toml`）                                                                     | 远程 OAuth 或 stdio 桥接                                                                                                          | OAuth / 外部 CLI                                          | 对照官方 Codex MCP 文档核对 `mcp_servers` 字段；本机 shell 无 codex 可执行文件，未运行                                                                                                                             | 配置按文档核对；实测待做              |
+| OpenCode 1.18.18                                                                                    | 远程 OAuth 或 local stdio                                                                                                         | OAuth 默认                                                | 对照安装的 `opencode mcp add --help` 与官方 V2 文档核对 `mcp.servers`；未在 OpenCode 内完成登录调用                                                                                                                | 配置已核对；实测待做                  |
+| Gemini 网页版                                                                                       | Streamable HTTP + PKCE 授权码                                                                                                     | OAuth 2.1 / DCR                                           | 对照官方帮助与 OAuth 2.1 指南核对元数据/端点；未连接真实 Gemini 账户或公网 HTTPS                                                                                                                                   | 待实测（不能宣称通过）                |
+| PostgreSQL / MySQL 运行期迁移与 SQL 后端                                                            | 0014_mcp_oauth.sql 与 SqlStore                                                                                                    | OAuth 2.1                                                 | `packages/database/test` 静态测试通过；另在隔离 PostgreSQL 18.6 与 MySQL 8.4 容器中执行迁移，并用 SQL 后端跑通 OAuth 登录、MCP 创建/搜索任务、刷新轮换与重放撤销、审计、维护清理（临时脚本）                       | 实测通过（隔离容器）                  |
+| 生产 HTTPS 终止                                                                                     | Caddy/外部网关                                                                                                                    | —                                                         | 用 Fastify `inject` 验证 HTTPS origin 的元数据与 HTTP 生产 503；未起公网隧道或真实证书网关                                                                                                                         | 配置逻辑已验证；部署环境待实测        |
 
 ## 本地验证命令
 
@@ -269,7 +306,7 @@ pnpm --filter @devtodo/mcp build
 pnpm --filter @devtodo/api typecheck
 pnpm --filter @devtodo/web typecheck
 pnpm --filter @devtodo/mcp-cli typecheck
-pnpm vitest run apps/api/test/mcp.test.ts apps/api/test/mcp-cli.test.ts packages/database/test
+pnpm vitest run apps/api/test/mcp.test.ts apps/api/test/mcp-cli.test.ts apps/api/test/mcp-tokens.test.ts packages/database/test
 pnpm lint
 pnpm openapi:check
 E2E_REAL=1 pnpm exec playwright test apps/web/e2e/mcp-ui.spec.ts --project=chromium
@@ -287,3 +324,5 @@ E2E_REAL=1 pnpm exec playwright test apps/web/e2e/mcp-ui.spec.ts --project=chrom
 - 登录页是 TaskDock 内置的服务端 HTML 页面，复用现有用户名/密码与限流，不复用网页端已有的 refresh cookie 会话（OAuth 流程中会要求重新输入 TaskDock 密码）。
 - 远程 MCP 需要浏览器完成 OAuth；纯无头环境可先用 `--no-browser` 打印授权 URL，在另一台有浏览器的设备打开并完成回调（回调必须能访问运行 CLI 的本机回环端口；远程无头机器需要端口转发）。
 - 所有实际远程/网页客户端测试前都需要 HTTPS 配置和授权测试账号；本次按要求未上线、未建公网隧道、未连接真实账户。
+- MCP 专用令牌是给私有 MCPHub 等**服务端聚合入口**的 Bearer 凭据，不是面向网页聊天或终端用户的长久登录方式；TaskDock 无法校验 MCPHub 的账号/分组权限，必须在 Hub 侧只暴露给对应身份的私有入口。
+- 本仓库未修改或连接 NAS MCPHub，真实 Hub 上 TaskDock 上游字段、私有入口/分组和工具列表刷新需要按 Hub 版本文档配置；可能需要在客户端重连/刷新工具后才看到 TaskDock 工具。

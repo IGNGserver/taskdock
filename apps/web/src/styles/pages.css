@@ -1777,3 +1777,9 @@
 .m3e-calendar-day__indicator {
   inset-block-end: 8px;
 }
+
+.settings-mcp-token-form,
+.settings-mcp-token-reveal {
+  display: grid;
+  gap: 12px;
+}

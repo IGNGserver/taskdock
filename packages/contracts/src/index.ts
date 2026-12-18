@@ -244,6 +244,17 @@ export interface McpConnectionDto {
   revokedAt: string | null;
 }
 
+export interface McpTokenDto {
+  id: string;
+  name: string;
+  scopes: string[];
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
 export interface DeviceDto {
   id: string;
   name: string;

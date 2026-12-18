@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   databaseReady,
@@ -709,8 +710,78 @@ async function main(): Promise<void> {
       'deleting an event also removed its task',
     );
 
+    // Dedicated MCP tokens: only the SHA-256 hash is persisted, listing is
+    // owner-scoped, cross-owner revocation is rejected, and last-used/revoked
+    // bookkeeping round-trips through both SQL dialects.
+    const rawMcpToken = `tdm_integration_${uuidv7()}_secret`;
+    const mcpTokenHash = createHash('sha256').update(rawMcpToken).digest('hex');
+    const mcpTokenNow = new Date(fixtureTimestamp).toISOString();
+    const mcpToken = await restartStore.withMutation(() =>
+      restartStore.createMcpAccessToken({
+        id: uuidv7(),
+        ownerId: owner.id,
+        name: 'Integration MCPHub',
+        scopes: ['tasks:read', 'tasks:write'],
+        tokenHash: mcpTokenHash,
+        expiresAt: new Date(fixtureTimestamp + 30 * 86_400_000).toISOString(),
+        lastUsedAt: null,
+        revokedAt: null,
+        createdAt: mcpTokenNow,
+        updatedAt: mcpTokenNow,
+      }),
+    );
+    const foundMcpToken = await restartStore.findMcpAccessTokenByHash(mcpTokenHash);
+    assert(
+      foundMcpToken?.id === mcpToken.id &&
+        foundMcpToken.ownerId === owner.id &&
+        foundMcpToken.scopes.join(' ') === 'tasks:read tasks:write',
+      'MCP token hash lookup did not round-trip',
+    );
+    assert(
+      (await restartStore.listMcpAccessTokens(owner.id)).some(
+        (candidate) => candidate.id === mcpToken.id,
+      ),
+      'MCP token missing from owner list',
+    );
+    assert(
+      (await restartStore.listMcpAccessTokens(ownerB)).every(
+        (candidate) => candidate.id !== mcpToken.id,
+      ),
+      'MCP token leaked into another owner list',
+    );
+    await expectDomainError(
+      () => restartStore.revokeMcpAccessToken(ownerB, mcpToken.id, mcpTokenNow),
+      'ENTITY_NOT_FOUND',
+    );
+    assert(
+      (await restartStore.findMcpAccessTokenByHash(mcpTokenHash))?.revokedAt === null,
+      'cross-owner MCP token revocation changed the token',
+    );
+    await restartStore.updateMcpAccessTokenLastUsed(mcpToken.id, mcpTokenNow);
+    assert(
+      (await restartStore.findMcpAccessTokenByHash(mcpTokenHash))?.lastUsedAt === mcpTokenNow,
+      'MCP token last-used timestamp did not persist',
+    );
+    const revokedMcpToken = await restartStore.withMutation(() =>
+      restartStore.revokeMcpAccessToken(owner.id, mcpToken.id, mcpTokenNow),
+    );
+    assert(revokedMcpToken.revokedAt === mcpTokenNow, 'MCP token revocation did not persist');
+    const mcpTokenRows = await cleanupDatabase.query(
+      'SELECT * FROM mcp_access_tokens WHERE id = $1',
+      [mcpToken.id],
+    );
+    assert(mcpTokenRows.rows.length === 1, 'MCP token row missing after SQL round-trip');
+    assert(
+      !JSON.stringify(mcpTokenRows.rows[0]).includes(rawMcpToken),
+      'MCP token plaintext leaked into the database row',
+    );
+    assert(
+      (await restartStore.findMcpAccessTokenByHash(mcpTokenHash))?.tokenHash === mcpTokenHash,
+      'MCP token hash did not persist',
+    );
+
     console.log(
-      `PASS: ${engine} migration, row-level transaction, owner isolation, two-process concurrency, idempotency, rollback, restart, multi-placement invariants, and SqlTreeStore v2 delete preview/tree deletion; cursor ${afterRestart.cursor}`,
+      `PASS: ${engine} migration, row-level transaction, owner isolation, two-process concurrency, idempotency, rollback, restart, multi-placement invariants, SqlTreeStore v2 delete preview/tree deletion, and hash-only MCP token persistence; cursor ${afterRestart.cursor}`,
     );
   } finally {
     for (const store of stores) {
