@@ -34,6 +34,10 @@ jobs:
   validate:
     name: 发布前检查
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     services:
       postgres:
         image: postgres:18.6-alpine3.24@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
@@ -63,98 +67,139 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
-      - name: 拒绝覆盖已有标签或 Release
+      - name: 校验发布输入、目标提交与可复用质量证据
+        id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
           RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          tag="v${RELEASE_VERSION}"
-          assert_absent() {
-            local kind="$1"
-            local endpoint="$2"
-            local output
-            if output="$(gh api "${endpoint}" 2>&1)"; then
-              echo "${kind} ${tag} 已存在；版本不可变，请使用新版本号。" >&2
-              exit 1
-            fi
-            if ! grep -q 'HTTP 404' <<<"${output}"; then
-              printf '无法确认 %s 是否不存在，停止发布：\n%s\n' "${kind}" "${output}" >&2
-              exit 1
-            fi
-          }
-          assert_absent 'Release' "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}"
-          assert_absent 'Git 标签' "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}"
+          RELEASE_TYPE: ${{ inputs.release_type }}
+          RELEASE_CHANGES: ${{ inputs.changes }}
+        run: python3 scripts/release_preflight.py
       - name: 设置 pnpm
+        if: success() && steps.preflight.outputs.reuse != 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 11.18.0
       - name: 设置 Node.js
+        if: success() && steps.preflight.outputs.reuse != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 24.18.0
           cache: pnpm
       - name: 安装依赖
+        if: success() && steps.preflight.outputs.reuse != 'true'
         run: pnpm install --frozen-lockfile
-      - name: 校验版本号和中文更新说明
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          RELEASE_CHANGES: ${{ inputs.changes }}
-          RELEASE_TYPE: ${{ inputs.release_type }}
+      - name: 补跑发布工具单元测试
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: 检查高危依赖公告
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: pnpm audit --audit-level=high --registry=https://registry.npmjs.org
+      - name: 检查 Compose 配置
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        shell: bash
         run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-
-          version = os.environ['RELEASE_VERSION'].strip()
-          changes = os.environ['RELEASE_CHANGES'].strip()
-          if not re.fullmatch(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:alpha|beta|rc)\.(?:0|[1-9]\d*))?', version):
-              print(f'版本号格式不正确: {version}', file=sys.stderr)
-              sys.exit(1)
-          prerelease = '-' in version
-          if os.environ.get('RELEASE_TYPE') == 'release' and prerelease:
-              print('正式发布不能使用 alpha、beta 或 rc 预发布版本号。', file=sys.stderr)
-              sys.exit(1)
-          if os.environ.get('RELEASE_TYPE') == 'prerelease' and not prerelease:
-              print('预发布必须使用带 alpha、beta 或 rc 后缀的版本号。', file=sys.stderr)
-              sys.exit(1)
-          if not changes or not re.search(r'[\u4e00-\u9fff]', changes):
-              print('发布说明必须包含中文，并且不能是空白内容。', file=sys.stderr)
-              sys.exit(1)
-          print(f'准备发布 TaskDock {version}')
-          PY
+          set -euo pipefail
+          export APP_VERSION=validate APP_ORIGIN=http://localhost:3000
+          export POSTGRES_PASSWORD=validate MYSQL_PASSWORD=validate MYSQL_ROOT_PASSWORD=validate
+          export DATABASE_URL=postgres://validate:validate@127.0.0.1:5432/validate
+          export BOOTSTRAP_TOKEN=validate-token-at-least-32-characters-long
+          export ACCESS_TOKEN_SECRET=validate-secret-at-least-32-characters-long
+          export REFRESH_TOKEN_PEPPER=validate-pepper-at-least-32-characters-long
+          export CORS_ALLOWED_ORIGINS=http://localhost:3000
+          export OWNER_USERNAME=validate OWNER_PASSWORD=validate-password
+          docker compose -f compose.yaml config --quiet
+          docker compose -f compose.external-db.yaml config --quiet
+          docker compose -f compose.mysql.yaml config --quiet
       - name: 格式检查
+        if: success() && steps.preflight.outputs.reuse != 'true'
         run: pnpm format:check
       - name: Lint
+        if: success() && steps.preflight.outputs.reuse != 'true'
         run: pnpm lint
+      - name: 设计令牌与品牌检查
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: |
+          pnpm tokens:check
+          pnpm brand:sync
+      - name: OpenAPI 检查
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: pnpm openapi:check
+      - name: 浏览器回归清单解析
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: pnpm exec playwright test --list
       - name: 类型检查
+        if: success() && steps.preflight.outputs.reuse != 'true'
         run: pnpm typecheck
       - name: 单元测试
+        if: success() && steps.preflight.outputs.reuse != 'true'
         run: pnpm test
       - name: 集成测试
+        if: success() && steps.preflight.outputs.reuse != 'true'
         env:
           TASKDOCK_TEST_DATABASE_URL: postgres://devtodo:devtodo_test_password@127.0.0.1:5432/devtodo_test
         run: pnpm test:integration
       - name: 构建
+        if: success() && steps.preflight.outputs.reuse != 'true'
         run: pnpm build
-      - name: MySQL 方言与集成测试
-        env:
-          TASKDOCK_MYSQL_TEST_URL: mysql://root:root_test_password@127.0.0.1:3306
-          TASKDOCK_TEST_DATABASE_URL: mysql://root:root_test_password@127.0.0.1:3306/devtodo_mysql_test
+      - name: 预压缩静态产物检查
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: pnpm exec tsx scripts/check-static-delivery.ts
+      - name: MySQL 方言、集成与运行期检查
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        shell: bash
         run: |
           set -euo pipefail
-          pnpm test:mysql-compat
-          pnpm test:integration
+          TASKDOCK_MYSQL_TEST_URL=mysql://root:root_test_password@127.0.0.1:3306 \
+            pnpm test:mysql-compat
+          TASKDOCK_TEST_DATABASE_URL=mysql://root:root_test_password@127.0.0.1:3306/devtodo_mysql_test \
+            pnpm test:integration
           node -e "const mysql=require('mysql2/promise');(async()=>{const c=await mysql.createConnection({host:'127.0.0.1',port:3306,user:'root',password:'root_test_password'});await c.query('CREATE DATABASE IF NOT EXISTS devtodo_mysql_runtime CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');await c.end();})()"
-          TASKDOCK_TEST_DATABASE_URL=mysql://root:root_test_password@127.0.0.1:3306/devtodo_mysql_runtime pnpm test:mysql-runtime
-      - name: OpenAPI 检查
-        run: pnpm openapi:check
+          TASKDOCK_TEST_DATABASE_URL=mysql://root:root_test_password@127.0.0.1:3306/devtodo_mysql_runtime \
+            pnpm test:mysql-runtime
+      - name: PostgreSQL 重启与移动端加载基准
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PG_BIN="$(pg_config --bindir)"
+          export PG_CTL="$PG_BIN/pg_ctl"
+          export PGDATA="$RUNNER_TEMP/taskdock-runtime-pg/data"
+          mkdir -p "$(dirname "$PGDATA")"
+          "$PG_BIN/initdb" -D "$PGDATA" -A trust -U devtodo
+          trap '"$PG_CTL" -D "$PGDATA" -m fast stop || true' EXIT
+          "$PG_CTL" -D "$PGDATA" -l "$(dirname "$PGDATA")/postgres.log" -o "-p 55439 -h 127.0.0.1 -k $(dirname "$PGDATA")" start
+          "$PG_BIN/createdb" -h 127.0.0.1 -p 55439 -U devtodo devtodo_runtime
+          DATABASE_URL=postgres://devtodo@127.0.0.1:55439/devtodo_runtime pnpm db:migrate
+          TASKDOCK_TEST_DATABASE_URL=postgres://devtodo@127.0.0.1:55439/devtodo_runtime pnpm test:pg-runtime
+          "$PG_BIN/createdb" -h 127.0.0.1 -p 55439 -U devtodo devtodo_benchmark
+          TASKDOCK_TEST_DATABASE_URL=postgres://devtodo@127.0.0.1:55439/devtodo_benchmark pnpm exec tsx scripts/sync-bootstrap-benchmark.ts | tee mobile-loading-benchmark.json
+      - name: 准备浏览器测试依赖
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        uses: ./.github/actions/playwright-setup
+      - name: 创建隔离的真实浏览器数据库
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: PGPASSWORD=devtodo_test_password psql -h 127.0.0.1 -U devtodo -d postgres -c 'CREATE DATABASE devtodo_e2e'
+      - name: 普通浏览器 E2E
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: pnpm test:e2e
+      - name: 真实链路与 MCP 浏览器 E2E
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: E2E_PWA=1 E2E_REAL=1 pnpm test:e2e
+        env:
+          E2E_DATABASE_URL: postgres://devtodo:devtodo_test_password@127.0.0.1:5432/devtodo_e2e
+      - name: Compose 冒烟
+        if: success() && steps.preflight.outputs.reuse != 'true'
+        run: pnpm compose:smoke
 
   mobile-android:
     name: 构建 Android 安装包
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -226,12 +271,15 @@ jobs:
           if-no-files-found: error
 
   docker:
-    name: 构建并发布 Docker 镜像
+    name: 构建并暂存 Docker 镜像
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -246,60 +294,70 @@ jobs:
       - name: 记录构建元数据
         id: buildmeta
         run: echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-      - name: 生成镜像标签
-        id: meta
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          RELEASE_TYPE: ${{ inputs.release_type }}
-        run: |
-          {
-            echo "tags<<EOF"
-            echo "${REGISTRY_IMAGE}:${RELEASE_VERSION}"
-            echo "${REGISTRY_IMAGE}:v${RELEASE_VERSION}"
-            if [ "${RELEASE_TYPE}" = "release" ]; then
-              echo "${REGISTRY_IMAGE}:latest"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-      - name: 拒绝覆盖已有 GHCR 版本
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          for tag in "${RELEASE_VERSION}" "v${RELEASE_VERSION}"; do
-            if output="$(docker buildx imagetools inspect "${REGISTRY_IMAGE}:${tag}" 2>&1)"; then
-              echo "GHCR 镜像 ${REGISTRY_IMAGE}:${tag} 已存在；拒绝覆盖不可变版本。" >&2
-              exit 1
-            elif ! grep -qi 'not found' <<<"${output}"; then
-              printf '无法确认 GHCR 版本是否不存在，停止发布：\n%s\n' "${output}" >&2
-              exit 1
-            fi
-          done
-      - name: 构建并推送镜像
+      - name: 构建镜像并仅按 digest 暂存
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: infra/docker/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             COMMIT_SHA=${{ github.sha }}
             BUILD_TIME=${{ steps.buildmeta.outputs.time }}
           labels: |
             org.opencontainers.image.title=TaskDock
             org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/IGNGserver/taskdock
+          provenance: false
+          sbom: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: 写入镜像摘要元数据
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "镜像构建未返回有效 digest: $IMAGE_DIGEST" >&2
+            exit 1
+          fi
+          mkdir -p image-meta
+          IMAGE_DIGEST="$IMAGE_DIGEST" RELEASE_VERSION="$RELEASE_VERSION" REGISTRY_IMAGE="$REGISTRY_IMAGE" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          payload = {
+              'digest': os.environ['IMAGE_DIGEST'],
+              'commit': os.environ['GITHUB_SHA'],
+              'version': os.environ['RELEASE_VERSION'],
+              'image': os.environ['REGISTRY_IMAGE'],
+          }
+          Path('image-meta/image-meta.json').write_text(
+              json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
+              encoding='utf-8',
+          )
+          PY
+      - name: 上传镜像摘要元数据
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskdock-image-meta
+          path: image-meta/image-meta.json
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    name: 创建 GitHub Release
+    name: 最终发布与确认
     needs:
+      - validate
       - mobile-android
       - docker
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+      packages: write
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -309,49 +367,25 @@ jobs:
           name: taskdock-android
           path: release-assets
           merge-multiple: true
-      - name: 写入中文发布说明
-        env:
-          RELEASE_CHANGES: ${{ inputs.changes }}
-        run: |
-          printf '%s\n' "$RELEASE_CHANGES" > release-notes.md
-          printf '\n\n---\n\n## Docker 镜像\n\n```text\nghcr.io/igngserver/taskdock:%s\n```\n' '${{ inputs.version }}' >> release-notes.md
-          printf '\n## 本次附件\n\n- 已签名 Android APK\n- GitHub 自动提供的 Source code (zip) 和 Source code (tar.gz)\n' >> release-notes.md
-      - name: 校验发布资产
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          apk="release-assets/TaskDock-${RELEASE_VERSION}-android.apk"
-          test -s "$apk" || { echo "缺少发布资产: $apk" >&2; exit 1; }
-          mapfile -t assets < <(find release-assets -maxdepth 1 -type f -print | sort)
-          test "${#assets[@]}" -eq 1 || {
-            printf '发布资产必须只有 Android APK，实际文件：\n%s\n' "${assets[*]}" >&2
-            exit 1
-          }
-          test "${assets[0]}" = "$apk" || {
-            echo "发现非预期发布资产: ${assets[0]}" >&2
-            exit 1
-          }
-      - name: 创建 Release
+      - name: 下载镜像摘要元数据
+        uses: actions/download-artifact@v4
+        with:
+          name: taskdock-image-meta
+          path: image-meta
+      - name: 校验签名产物与镜像并幂等发布
         env:
           GH_TOKEN: ${{ github.token }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TYPE: ${{ inputs.release_type }}
-        run: |
-          set -euo pipefail
-          tag="v${RELEASE_VERSION}"
-          if gh release view "${tag}" >/dev/null 2>&1; then
-            echo "Release ${tag} 在发布期间已出现；拒绝合并或替换既有资产。" >&2
-            exit 1
-          fi
-          args=("${tag}" --title "TaskDock ${RELEASE_VERSION}" --target "${GITHUB_SHA}" --notes-file release-notes.md release-assets/*)
-          if [ "${RELEASE_TYPE}" = "prerelease" ]; then
-            args+=(--prerelease)
-          fi
-          gh release create "${args[@]}"
-      - name: Trigger website deploy
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/${GITHUB_REPOSITORY}/dispatches" -f event_type=release-published
+          RELEASE_CHANGES: ${{ inputs.changes }}
+          APK_PATH: release-assets/TaskDock-${{ inputs.version }}-android.apk
+          IMAGE_META_PATH: image-meta/image-meta.json
+        run: python3 scripts/release_publish.py
 
-# 手动发布流程：默认生成预发布版本。
+# 发布顺序：质量门禁（复用同源码树证据或完整补测）→ Android 签名 APK 与
+# 镜像按 digest 暂存 → 最终 job 在全部成功后先建草稿 Release 并校验 APK，
+# 再推送不可变镜像版本标签、发布 Release、移动正式版 latest，最后触发官网。
+# 镜像版本标签与 latest 绝不提前公开；失败后重跑最终 job 会校验并续做已完成步骤。

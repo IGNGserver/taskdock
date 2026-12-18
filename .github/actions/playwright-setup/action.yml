@@ -1,0 +1,40 @@
+name: playwright-setup
+description: Install Playwright browsers with the repository CI mirror settings
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare Ubuntu package downloads for browser tests
+      shell: bash
+      run: |
+        sudo python3 - <<'PY'
+        from pathlib import Path
+        import re
+        paths = [Path('/etc/apt/sources.list'), Path('/etc/apt/apt-mirrors.txt'), *Path('/etc/apt/sources.list.d').glob('*.list'), *Path('/etc/apt/sources.list.d').glob('*.sources')]
+        mirror = re.compile(r'(?<!\S)https?://azure\.archive\.ubuntu\.com/ubuntu(/?)(?!\S)')
+        for path in paths:
+            if not path.is_file():
+                continue
+            source = path.read_text()
+            updated_lines = []
+            for line in source.splitlines(keepends=True):
+                comment = re.search(r'(?<!\S)#', line)
+                end = comment.start() if comment else len(line)
+                active = mirror.sub(r'https://archive.ubuntu.com/ubuntu\1', line[:end])
+                updated_lines.append(active + line[end:])
+            updated = ''.join(updated_lines)
+            if source != updated:
+                path.write_text(updated)
+                print(f'Updated Ubuntu package mirror URI in {path}')
+        Path('/etc/apt/apt.conf.d/80-ci-downloads').write_text('Acquire::Retries "2";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n')
+        PY
+    - name: Cache Playwright browsers
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          playwright-${{ runner.os }}-
+    - name: Install Playwright browsers
+      shell: bash
+      run: pnpm exec playwright install --with-deps chromium firefox webkit
