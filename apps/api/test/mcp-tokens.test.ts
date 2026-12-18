@@ -18,7 +18,6 @@ import { buildServer } from '../src/server.js';
 import { MemoryStore } from '../src/store.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const tsxBin = resolve(root, 'node_modules/.bin/tsx');
 const apiSource = resolve(root, 'apps/api/src/main.ts');
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -510,7 +509,7 @@ describe('MCP dedicated tokens', () => {
   it('keeps the raw dedicated token out of real API process logs', async () => {
     const logPort = await freePort();
     const logBase = `http://127.0.0.1:${logPort}`;
-    const child = spawn(tsxBin, [apiSource], {
+    const child = spawn(process.execPath, ['--import', 'tsx', apiSource], {
       cwd: root,
       env: childEnv({
         APP_PORT: String(logPort),
@@ -577,7 +576,7 @@ describe('MCP dedicated tokens', () => {
       child.stdout.destroy();
       child.stderr.destroy();
     }
-  });
+  }, 30_000);
 
   it('keeps the production HTTPS boundary for dedicated tokens', async () => {
     const built = await buildServer({

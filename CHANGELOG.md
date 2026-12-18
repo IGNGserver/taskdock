@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.0
+
+- TaskDock 支持为私有 MCPHub 创建绑定当前 Owner 的专用令牌：默认只读，可授权写入、设置到期并随时撤销。令牌明文仅显示一次，应只保存在私有 MCPHub 服务端；原有 OAuth 和本地 stdio 方式继续可用。
+- PostgreSQL 和 MySQL 新增 0015 增量迁移。升级前请备份，生产 MCP 请使用 HTTPS。各 harness 只能通过其有权访问的私有入口复用，不应共享 TaskDock 上游令牌。
+
 ## 2.0.0
 
 - 新增 [TaskDock MCP](docs/MCP.md)：通过远程 HTTPS 或本地 stdio 桥接授权 AI 管理任务；复用 TaskDock 的任务同步与幂等写入。可在网页「设置 → MCP 连接」查看和撤销授权。
