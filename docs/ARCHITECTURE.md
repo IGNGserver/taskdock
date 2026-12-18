@@ -11,7 +11,7 @@ Web/PWA 直接加载 React Web 产物，并通过浏览器的 Fetch、Cookie、I
 - `packages/database`：Drizzle 描述、显式 SQL migration、外部库/SSL/连接池配置、ready 检查。
 - `apps/api`：认证、Owner 限定的资源端点、同步协议、SQL adapter（PostgreSQL / MySQL）和可选 Redis cache adapter。
 - `packages/sync-client`：IndexedDB/Dexie v2 schema、v1 outbox 转换、push/pull、冲突记录、tombstone 和重同步。
-- `packages/mcp`：MCP 工具定义、严格 Zod 参数、scope 标注、幂等 mutation 构造与 TaskDock 后端端口；由 `apps/api/src/mcp/` 挂到 `/mcp` 与 OAuth 2.1 路由。
+- `packages/mcp`：MCP 工具定义、严格 Zod 参数、scope 标注、幂等 mutation 构造与 TaskDock 后端端口；由 `apps/api/src/mcp/` 挂到 `/mcp`、OAuth 2.1 路由与 MCP 专用令牌验证。
 - `apps/mcp`：`taskdock-mcp` stdio 桥接 CLI（浏览器 OAuth 登录、令牌存储/刷新、stdio ↔ 远程 MCP 代理）。
 - `apps/web`：React/PWA 目录树、混合排序、工作流、步骤、日期/Placement 和删除预览界面。
 - `apps/mobile`：Capacitor 工程与 `apps/mobile/android` 原生 Compose/Room 客户端；原生客户端不依赖 React 页面来满足 v2 功能。
@@ -43,4 +43,4 @@ Web/PWA 直接加载 React Web 产物，并通过浏览器的 Fetch、Cookie、I
 
 ## MCP
 
-`/mcp` 使用 Streamable HTTP（同时支持 2026-07-28 与 2025 时代 legacy 回退）和内置 OAuth 2.1 授权服务器；MCP 工具复用 `V2TreeStore.applyMutationIdempotent` 与 Owner-scoped 读取，因此任务同步、权限与业务语义不另开路径。连接、scope、审计与迁移见 [MCP 集成](MCP.md)。
+`/mcp` 使用 Streamable HTTP（同时支持 2026-07-28 与 2025 时代 legacy 回退）和内置 OAuth 2.1 授权服务器，也接受所有者创建的 MCP 专用 Bearer 令牌（供私有 MCPHub 服务端上游一次配置）；MCP 工具复用 `V2TreeStore.applyMutationIdempotent` 与 Owner-scoped 读取，因此任务同步、权限与业务语义不另开路径。连接、专用令牌、scope、审计与迁移见 [MCP 集成](MCP.md)。

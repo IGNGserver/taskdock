@@ -95,6 +95,18 @@ export interface McpConnectionRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
 }
+export interface McpAccessTokenRecord {
+  id: string;
+  ownerId: string;
+  name: string;
+  scopes: string[];
+  tokenHash: string;
+  expiresAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
 export interface McpAuthCodeRecord {
   id: string;
   codeHash: string;
@@ -195,6 +207,7 @@ export interface StoreState {
   nativeChallenges: Map<string, NativeAuthChallenge>;
   mcpClients: Map<string, McpOAuthClientRecord>;
   mcpConnections: Map<string, McpConnectionRecord>;
+  mcpAccessTokens: Map<string, McpAccessTokenRecord>;
   mcpAuthCodes: Map<string, McpAuthCodeRecord>;
   mcpRefreshTokens: Map<string, McpRefreshTokenRecord>;
   mcpAuditEvents: McpAuditEventRecord[];
@@ -243,6 +256,7 @@ export class MemoryStore {
       nativeChallenges: new Map(),
       mcpClients: new Map(),
       mcpConnections: new Map(),
+      mcpAccessTokens: new Map(),
       mcpAuthCodes: new Map(),
       mcpRefreshTokens: new Map(),
       mcpAuditEvents: [],
@@ -567,6 +581,53 @@ export class MemoryStore {
       if (token.connectionId === connection.id && !token.revokedAt) token.revokedAt = revokedAt;
     }
     return structuredClone(connection);
+  }
+
+  createMcpAccessToken(token: McpAccessTokenRecord): McpAccessTokenRecord {
+    this.getUser(token.ownerId);
+    if (this.state.mcpAccessTokens.has(token.id))
+      throw new DomainError('MUTATION_REJECTED', 'MCP 令牌已存在');
+    if (this.findMcpAccessTokenByHash(token.tokenHash))
+      throw new DomainError('MUTATION_REJECTED', 'MCP 令牌哈希已存在');
+    const stored = structuredClone(token);
+    this.state.mcpAccessTokens.set(stored.id, stored);
+    return structuredClone(stored);
+  }
+
+  findMcpAccessTokenByHash(tokenHash: string): McpAccessTokenRecord | undefined {
+    const token = [...this.state.mcpAccessTokens.values()].find(
+      (row) => row.tokenHash === tokenHash,
+    );
+    return token ? structuredClone(token) : undefined;
+  }
+
+  listMcpAccessTokens(ownerId: string): McpAccessTokenRecord[] {
+    this.getUser(ownerId);
+    return [...this.state.mcpAccessTokens.values()]
+      .filter((token) => token.ownerId === ownerId)
+      .sort(
+        (left, right) =>
+          right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id),
+      )
+      .map((token) => structuredClone(token));
+  }
+
+  updateMcpAccessTokenLastUsed(id: string, at: string): void {
+    const token = this.state.mcpAccessTokens.get(id);
+    if (!token || token.revokedAt) return;
+    token.lastUsedAt = at;
+    token.updatedAt = at;
+  }
+
+  revokeMcpAccessToken(ownerId: string, id: string, revokedAt: string): McpAccessTokenRecord {
+    const token = this.state.mcpAccessTokens.get(id);
+    if (!token || token.ownerId !== ownerId)
+      throw new DomainError('ENTITY_NOT_FOUND', 'MCP 令牌不存在');
+    if (!token.revokedAt) {
+      token.revokedAt = revokedAt;
+      token.updatedAt = revokedAt;
+    }
+    return structuredClone(token);
   }
 
   createMcpAuthCode(code: McpAuthCodeRecord): McpAuthCodeRecord {
@@ -2207,6 +2268,15 @@ export interface Store {
     id: string,
     revokedAt: string,
   ): MaybePromise<McpConnectionRecord | undefined>;
+  createMcpAccessToken(token: McpAccessTokenRecord): MaybePromise<McpAccessTokenRecord>;
+  findMcpAccessTokenByHash(tokenHash: string): MaybePromise<McpAccessTokenRecord | undefined>;
+  listMcpAccessTokens(ownerId: string): MaybePromise<McpAccessTokenRecord[]>;
+  updateMcpAccessTokenLastUsed(id: string, at: string): MaybePromise<void>;
+  revokeMcpAccessToken(
+    ownerId: string,
+    id: string,
+    revokedAt: string,
+  ): MaybePromise<McpAccessTokenRecord>;
   createMcpAuthCode(code: McpAuthCodeRecord): MaybePromise<McpAuthCodeRecord>;
   findMcpAuthCodeByHash(codeHash: string): MaybePromise<McpAuthCodeRecord | undefined>;
   markMcpAuthCodeUsed(id: string, usedAt: string): MaybePromise<void>;
@@ -2291,6 +2361,8 @@ function restoreStoreState(target: StoreState, snapshot: StoreState): void {
   for (const [id, row] of snapshot.mcpClients) target.mcpClients.set(id, row);
   target.mcpConnections.clear();
   for (const [id, row] of snapshot.mcpConnections) target.mcpConnections.set(id, row);
+  target.mcpAccessTokens.clear();
+  for (const [id, row] of snapshot.mcpAccessTokens) target.mcpAccessTokens.set(id, row);
   target.mcpAuthCodes.clear();
   for (const [id, row] of snapshot.mcpAuthCodes) target.mcpAuthCodes.set(id, row);
   target.mcpRefreshTokens.clear();

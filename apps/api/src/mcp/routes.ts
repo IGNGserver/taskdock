@@ -20,6 +20,7 @@ import type { Store } from '../store.js';
 import type { V2TreeStore } from '../tree-store.js';
 import { TreeMcpBackend } from './backend.js';
 import {
+  MCP_TOKEN_PREFIX,
   OAuthEndpointError,
   validateRedirectUri,
   type McpOAuthService,
@@ -403,7 +404,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
   const resourceMetadataUrl = mcpOAuth.protectedResourceMetadataUrl;
   const canonicalResource = new URL(mcpOAuth.canonicalResource);
   const verifier = {
-    verifyAccessToken: (token: string) => mcpOAuth.verifyAccessToken(token),
+    verifyAccessToken: (token: string) =>
+      token.startsWith(MCP_TOKEN_PREFIX)
+        ? mcpOAuth.verifyMcpToken(token)
+        : mcpOAuth.verifyAccessToken(token),
   };
 
   app.register(async (mcp) => {

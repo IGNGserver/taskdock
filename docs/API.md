@@ -74,5 +74,6 @@ v2 设置通过 `/api/v2/settings` 保存 `ROOT/RECENT_FOLDER` 目标；`GET /ap
 - `GET /oauth/authorize`、`POST /oauth/authorize/login`、`POST /oauth/authorize/decision`
 - `POST /oauth/register`（RFC 7591 DCR）、`POST /oauth/token`（授权码 + PKCE S256、刷新令牌）、`POST /oauth/revoke`（RFC 7009）
 - `GET /api/v2/mcp/connections` 返回 `{ items, endpoint }`，`DELETE /api/v2/mcp/connections/:id` 撤销 MCP 连接
+- `GET /api/v2/mcp/tokens` 返回 `{ items, endpoint }`，`POST /api/v2/mcp/tokens` 创建命名、可到期、可撤销、绑定当前 Owner 的 MCP 专用令牌（默认 `tasks:read`，可显式选 `tasks:read tasks:write`，有效期 1–365 天），`DELETE /api/v2/mcp/tokens/:id` 立即撤销；令牌明文只在创建响应的 `token` 字段出现一次，列表只返回元数据
 
-MCP 访问令牌只对 `/mcp` 有效，不等同于普通 TaskDock 登录令牌；scope 为 `tasks:read`/`tasks:write`。工具清单、OAuth 行为、安全边界、harness/Gemini 配置和兼容矩阵见 [MCP 集成](MCP.md)。
+MCP 访问令牌（OAuth 访问令牌和 MCP 专用令牌）只对 `/mcp` 有效，不等同于普通 TaskDock 登录令牌；专用令牌不能访问上述 REST 管理接口。scope 为 `tasks:read`/`tasks:write`。工具清单、OAuth 行为、专用令牌、私有 MCPHub 一次配置的适用范围、安全边界、harness/Gemini 配置和兼容矩阵见 [MCP 集成](MCP.md)。

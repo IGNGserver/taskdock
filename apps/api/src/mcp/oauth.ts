@@ -1,10 +1,11 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { MCP_READ_SCOPE, MCP_SCOPES, type McpScope } from '@devtodo/mcp';
-import { uuidv7 } from '@devtodo/contracts';
+import { MCP_READ_SCOPE, MCP_SCOPES, MCP_WRITE_SCOPE, type McpScope } from '@devtodo/mcp';
+import { uuidv7, type McpTokenDto } from '@devtodo/contracts';
 import { DomainError } from '@devtodo/domain';
 import { OAuthError, OAuthErrorCode, type AuthInfo } from '@modelcontextprotocol/server';
 import { jwtVerify, SignJWT } from 'jose';
 import type {
+  McpAccessTokenRecord,
   McpAuditEventRecord,
   McpAuthCodeRecord,
   McpConnectionRecord,
@@ -16,6 +17,21 @@ export const MCP_RESOURCE_PATH = '/mcp';
 export const MCP_AUTH_CODE_TTL_MS = 120_000;
 export const MCP_OAUTH_SESSION_TTL_MS = 10 * 60_000;
 export const MCP_CSRF_COOKIE_TTL_SECONDS = 600;
+export const MCP_TOKEN_PREFIX = 'tdm_';
+export const MCP_TOKEN_DEFAULT_TTL_DAYS = 90;
+export const MCP_TOKEN_MAX_TTL_DAYS = 365;
+export const MCP_TOKEN_MAX_NAME_LENGTH = 120;
+
+export interface McpTokenCreateInput {
+  name: string;
+  scopes?: McpScope[];
+  expiresInDays?: number;
+}
+
+export interface McpTokenCreateResult {
+  token: string;
+  item: McpTokenDto;
+}
 
 export interface McpOAuthConfig {
   nodeEnv: string;
@@ -171,6 +187,36 @@ function parseScopes(value: string | undefined): McpScope[] | null {
     if (!scopes.includes(scope as McpScope)) scopes.push(scope as McpScope);
   }
   return scopes;
+}
+
+function normalizeMcpTokenScopes(value: readonly string[] | undefined): McpScope[] {
+  const requested = value?.length ? [...new Set(value)] : [MCP_READ_SCOPE];
+  if (requested.some((scope) => !MCP_SCOPES.includes(scope as McpScope)))
+    throw new DomainError('VALIDATION_FAILED', 'MCP 令牌权限无效');
+  if (requested.includes(MCP_WRITE_SCOPE) && !requested.includes(MCP_READ_SCOPE))
+    throw new DomainError('VALIDATION_FAILED', '写入权限必须同时包含 tasks:read');
+  return requested.includes(MCP_WRITE_SCOPE) ? [MCP_READ_SCOPE, MCP_WRITE_SCOPE] : [MCP_READ_SCOPE];
+}
+
+function validStoredMcpTokenScopes(value: readonly string[]): McpScope[] | null {
+  const scopes = [...new Set(value)];
+  if (!scopes.length || scopes.some((scope) => !MCP_SCOPES.includes(scope as McpScope)))
+    return null;
+  if (!scopes.includes(MCP_READ_SCOPE)) return null;
+  return scopes.includes(MCP_WRITE_SCOPE) ? [MCP_READ_SCOPE, MCP_WRITE_SCOPE] : [MCP_READ_SCOPE];
+}
+
+function mcpTokenDto(record: McpAccessTokenRecord): McpTokenDto {
+  return {
+    id: record.id,
+    name: record.name,
+    scopes: [...record.scopes],
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    expiresAt: record.expiresAt,
+    lastUsedAt: record.lastUsedAt,
+    revokedAt: record.revokedAt,
+  };
 }
 
 export class McpOAuthService {
@@ -906,6 +952,113 @@ export class McpOAuthService {
       updatedAt: connection.updatedAt,
       lastUsedAt: connection.lastUsedAt,
       revokedAt: connection.revokedAt,
+    };
+  }
+
+  async createMcpToken(
+    ownerId: string,
+    input: McpTokenCreateInput,
+    requestId?: string | null,
+  ): Promise<McpTokenCreateResult> {
+    const name = input.name.trim();
+    if (!name || name.length > MCP_TOKEN_MAX_NAME_LENGTH)
+      throw new DomainError('VALIDATION_FAILED', 'MCP 令牌名称无效');
+    const scopes = normalizeMcpTokenScopes(input.scopes);
+    const expiresInDays = input.expiresInDays ?? MCP_TOKEN_DEFAULT_TTL_DAYS;
+    if (
+      !Number.isInteger(expiresInDays) ||
+      expiresInDays < 1 ||
+      expiresInDays > MCP_TOKEN_MAX_TTL_DAYS
+    )
+      throw new DomainError('VALIDATION_FAILED', 'MCP 令牌有效期必须在 1 到 365 天之间');
+    const now = this.now();
+    const nowIso = new Date(now).toISOString();
+    const rawToken = `${MCP_TOKEN_PREFIX}${randomToken(32)}`;
+    const record: McpAccessTokenRecord = {
+      id: uuidv7(),
+      ownerId,
+      name,
+      scopes,
+      tokenHash: hashToken(rawToken),
+      expiresAt: new Date(now + expiresInDays * 86_400_000).toISOString(),
+      lastUsedAt: null,
+      revokedAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    await this.store.withMutation(async () => this.store.createMcpAccessToken(record));
+    await this.audit({
+      ownerId,
+      clientId: record.id,
+      connectionId: record.id,
+      event: 'mcp.token_created',
+      outcome: 'ok',
+      requestId,
+    });
+    return { token: rawToken, item: mcpTokenDto(record) };
+  }
+
+  async listMcpTokens(ownerId: string): Promise<McpTokenDto[]> {
+    const records = await this.store.listMcpAccessTokens(ownerId);
+    return records.map(mcpTokenDto);
+  }
+
+  async revokeMcpToken(
+    ownerId: string,
+    id: string,
+    requestId?: string | null,
+  ): Promise<McpTokenDto> {
+    const nowIso = new Date(this.now()).toISOString();
+    const record = await this.store.withMutation(() =>
+      this.store.revokeMcpAccessToken(ownerId, id, nowIso),
+    );
+    await this.audit({
+      ownerId,
+      clientId: record.id,
+      connectionId: record.id,
+      event: 'mcp.token_revoked',
+      outcome: 'ok',
+      requestId,
+    });
+    return mcpTokenDto(record);
+  }
+
+  async verifyMcpToken(token: string): Promise<AuthInfo> {
+    if (!token.startsWith(MCP_TOKEN_PREFIX))
+      throw new OAuthError(OAuthErrorCode.InvalidToken, 'MCP 令牌无效');
+    const record = await this.store.findMcpAccessTokenByHash(hashToken(token));
+    if (!record) throw new OAuthError(OAuthErrorCode.InvalidToken, 'MCP 令牌无效');
+    const now = this.now();
+    const expiresAtMs = new Date(record.expiresAt).getTime();
+    if (record.revokedAt || !Number.isFinite(expiresAtMs) || expiresAtMs <= now)
+      throw new OAuthError(OAuthErrorCode.InvalidToken, 'MCP 令牌已过期或已撤销');
+    const scopes = validStoredMcpTokenScopes(record.scopes);
+    if (!scopes) throw new OAuthError(OAuthErrorCode.InvalidToken, 'MCP 令牌权限无效');
+    try {
+      await this.store.getUserRecord(record.ownerId);
+    } catch {
+      throw new OAuthError(OAuthErrorCode.InvalidToken, '账户不可用');
+    }
+    const previous = this.lastUsedWrites.get(record.id) ?? 0;
+    if (now - previous > 60_000) {
+      this.lastUsedWrites.set(record.id, now);
+      try {
+        await this.store.updateMcpAccessTokenLastUsed(record.id, new Date(now).toISOString());
+      } catch {
+        /* last-used tracking is best effort and never blocks a validated token */
+      }
+    }
+    return {
+      token,
+      clientId: record.id,
+      scopes,
+      expiresAt: Math.floor(expiresAtMs / 1000),
+      resource: new URL(this.resourceUrl),
+      extra: {
+        ownerId: record.ownerId,
+        connectionId: record.id,
+        clientName: record.name,
+      },
     };
   }
 
