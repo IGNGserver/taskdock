@@ -35,14 +35,15 @@
 
 ## 三、如何发版
 
-1. 确认目标提交已经合并到默认分支。
-2. 确认 CI 通过，至少包括格式检查、Lint、类型检查、单元测试、集成测试和构建。
+1. 确认目标提交已经合并到默认分支 `master` 的顶端。发布前检查会拒绝从其他分支触发或已经过期的提交。
+2. 确认质量门禁：发布前检查会优先复用**同一源码树、同一可信 CI workflow** 的完整质量证据；找不到可用证据时，发布 workflow 会自动补跑完整质量套件（包括两套浏览器 E2E、真实 MCP UI 和 PostgreSQL/MySQL 双数据库测试）。PR 阶段构建的 APK 或镜像不会用于发布。修改 CI workflow、仓库内 action 或质量证据脚本的提交不会复用旧证据，会按设计补跑完整质量套件。
 3. 打开 GitHub Actions，选择 **发布 TaskDock** Workflow，点击 **Run workflow**。
 4. 填写版本号，例如 `0.2.0-rc.1`。
 5. `发布类型` 保持默认的 **预发布**，除非本次明确要求稳定版。
 6. 在 `中文更新说明` 中写清楚本次更新。不得填写空白、只有英文或类似“若干修复”的无效说明。
-7. Workflow 会构建并上传 Android APK，并发布 GHCR Docker 镜像。GitHub 会为 Release 自动提供 `Source code (zip)` 和 `Source code (tar.gz)`；不会生成或上传校验和文件。
-8. Workflow 完成后，在 GitHub Release 页面检查发布说明和附件，再对外通知用户。
+7. Workflow 会先构建并验证已签名 Android APK，同时只以 digest（不创建版本标签或 `latest`）暂存 GHCR Docker 镜像。只有完整质量门禁、Android 签名和镜像构建都通过后，最终发布 job 才会创建草稿 Release、上传并校验 APK、推送不可变镜像版本标签、发布 Release；正式版在 Release 校验完成后才移动 `latest`，再触发官网部署。GitHub 会为 Release 自动提供 `Source code (zip)` 和 `Source code (tar.gz)`；不会生成或上传校验和文件。
+8. Workflow 完成后，在 GitHub Release 页面检查发布说明和附件，再对外通知用户。更新 feed 在发布 workflow 成功后重建，不会提前发布未完成的更新清单。
+9. 如果发布在最终阶段被中断或失败，**不要换版本号重新开始**：在同一 workflow run 中只重跑失败/中断的 **最终发布与确认** job。该 job 是幂等的，会核对已有草稿、APK 资产、镜像 digest、Git 标签和 Release 后继续未完成的步骤；如果已有版本标签或 Release 指向不同的源码提交或镜像 digest，会拒绝覆盖。重新 dispatch 一个相同版本会被发布前检查拒绝（版本不可变）。
 
 ## 四、Docker 镜像标签
 
@@ -52,14 +53,14 @@
 ghcr.io/igngserver/taskdock
 ```
 
-每次发布都会生成版本号标签：
+每次发布都会生成版本号标签（在最终发布校验通过后才创建）：
 
 ```text
 ghcr.io/igngserver/taskdock:0.2.0-rc.1
 ghcr.io/igngserver/taskdock:v0.2.0-rc.1
 ```
 
-只有正式稳定版会额外更新：
+只有正式稳定版会额外更新（在 Release 发布确认后才更新）：
 
 ```text
 ghcr.io/igngserver/taskdock:0.2.0
