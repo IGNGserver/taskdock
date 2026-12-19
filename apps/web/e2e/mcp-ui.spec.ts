@@ -304,15 +304,28 @@ test.describe('MCP task and connection visible in TaskDock UI', () => {
       timeout: 15_000,
     });
 
+    // The previous reveal remains visible until the new POST resolves. Bind
+    // both the one-time field and the list entry to this specific issuance.
+    const readIssuedToken = async (name: string, scope: string) => {
+      const reveal = tokenDetails
+        .locator('.settings-mcp-token-reveal')
+        .filter({ hasText: `${name} · ${scope} ·` });
+      await expect(reveal.getByText('令牌只显示这一次', { exact: true })).toBeVisible();
+      const field = reveal.getByLabel('MCP 专用令牌（仅显示一次）');
+      await expect(field).toBeVisible();
+      const value = await field.inputValue();
+      expect(/^tdm_[A-Za-z0-9_-]{43}$/.test(value), 'dedicated token format').toBe(true);
+      const entry = tokenDetails.locator('.settings-device-row').filter({
+        has: page.getByText(name, { exact: true }),
+      });
+      await expect(entry.getByText(name, { exact: true })).toBeVisible();
+      await expect(entry.getByText(scope)).toBeVisible();
+      return value;
+    };
+
     await tokenDetails.getByLabel('令牌名称').fill(readName);
     await tokenDetails.getByRole('button', { name: '创建令牌', exact: true }).click();
-    const revealed = tokenDetails.getByLabel('MCP 专用令牌（仅显示一次）');
-    await expect(revealed).toBeVisible();
-    const readToken = await revealed.inputValue();
-    expect(readToken).toMatch(/^tdm_/);
-    await expect(tokenDetails.getByText('令牌只显示这一次', { exact: true })).toBeVisible();
-    await expect(tokenDetails.getByText(readName, { exact: true })).toBeVisible();
-    await expect(tokenDetails.getByText(/只读（tasks:read）/).first()).toBeVisible();
+    const readToken = await readIssuedToken(readName, '只读（tasks:read）');
 
     const readSearch = await mcpToolStatus(readToken, 'search_tasks', {});
     expect(readSearch.status).toBe(200);
@@ -328,11 +341,9 @@ test.describe('MCP task and connection visible in TaskDock UI', () => {
     await writeSwitch.click();
     await expect(writeSwitch).toHaveAttribute('aria-checked', 'true');
     await tokenDetails.getByRole('button', { name: '创建令牌', exact: true }).click();
-    await expect.poll(async () => revealed.inputValue()).toMatch(/^tdm_/);
-    const writeToken = await revealed.inputValue();
-    expect(writeToken).not.toBe(readToken);
-    await expect(tokenDetails.getByText(writeName, { exact: true })).toBeVisible();
-    await expect(tokenDetails.getByText(/读写（tasks:read \+ tasks:write）/).first()).toBeVisible();
+    const writeToken = await readIssuedToken(writeName, '读写（tasks:read + tasks:write）');
+    // Keep the values out of assertion diagnostics even on a real reuse bug.
+    expect(writeToken !== readToken, 'each creation must issue a distinct token').toBe(true);
 
     const created = await callTool(writeToken, 'create_task', {
       title: taskTitle,

@@ -126,7 +126,7 @@ test('calendar distinguishes a failed load from an empty day and recovers on ret
 
     const addTask = page.getByRole('button', { name: '加入任务' });
     await expect(addTask).toBeDisabled();
-    await page.getByRole('button', { name: '重试' }).click();
+    await page.getByRole('button', { name: '重试', exact: true }).click();
     await expect(page.getByText('这一天还没有安排')).toBeVisible();
     await expect(page.locator('.m3e-alert--error')).toHaveCount(0);
     await expect(addTask).toBeEnabled();

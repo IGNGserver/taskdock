@@ -51,7 +51,6 @@ const placement = {
   version: 1,
   createdAt: '2026-09-19T00:00:00.000Z',
   updatedAt: '2026-09-19T00:00:00.000Z',
-  task: placementTask,
 };
 
 async function installMockApi(page: Page): Promise<void> {
@@ -113,7 +112,7 @@ async function installMockApi(page: Page): Promise<void> {
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ items: [placement] }),
+        body: JSON.stringify({ items: [{ ...placement, task: placementTask }] }),
       });
     if (await missingProgressiveRoute(route, path)) return;
     if (path.endsWith('/sync/snapshot'))
@@ -122,11 +121,11 @@ async function installMockApi(page: Page): Promise<void> {
         contentType: 'application/json',
         body: JSON.stringify({
           folders: [],
-          tasks: [],
+          tasks: [placementTask],
           notes: [],
           taskSteps: [],
-          timePoints: [],
-          placements: [],
+          timePoints: [point],
+          placements: [placement],
           workflows: [],
           workflowStages: [],
           workflowTaskMemberships: [],
@@ -318,39 +317,66 @@ test('route changes enter through a shared transition and logout is explicit', a
  */
 test('a background data refresh keeps calendar task rows mounted', async ({ page }) => {
   await signIn(page);
-  await page.goto('/time/calendar/2026-09-19');
-  await expect(page.locator('.task-row')).toBeVisible();
-  // Let the initial row entry fade finish before the recorder starts, so the
-  // assertion measures the refresh cycle and not the first paint.
-  await page.waitForTimeout(1_000);
-
-  await page.evaluate(() => {
-    const state = window as unknown as { __row?: Element | null; __rowFades?: number };
-    state.__row = document.querySelector('.task-row');
-    state.__rowFades = 0;
+  // Capture even a very fast first animation. Visibility and elapsed wall
+  // time do not tell us whether WebKit has delivered its animation events.
+  type CalendarWindow = Window & { __enteredRow?: Element };
+  await page.addInitScript(() => {
     document.addEventListener(
-      'animationstart',
+      'animationend',
       (event) => {
-        const animation = event as AnimationEvent;
         if (
-          animation.animationName === 'm3e-fade-in' &&
-          (animation.target as HTMLElement).classList.contains('task-row')
+          event.animationName === 'm3e-fade-in' &&
+          event.target instanceof Element &&
+          event.target.matches('.task-row')
         )
-          state.__rowFades = (state.__rowFades ?? 0) + 1;
+          (window as CalendarWindow).__enteredRow = event.target;
       },
       true,
     );
   });
+  await page.goto('/time/calendar/2026-09-19');
+  const row = page.locator('.task-row');
+  await expect(row).toBeVisible();
+  await expect(row.locator('.task-title')).toHaveText(placementTask.title);
+  await page.waitForFunction(() => {
+    const entered = (window as CalendarWindow).__enteredRow;
+    return entered && entered === document.querySelector('.task-row');
+  });
 
-  await page.evaluate(() => window.dispatchEvent(new Event('devtodo:data-changed')));
-  await page.waitForTimeout(600);
-
-  const result = await page.evaluate(() => {
-    const state = window as unknown as { __row?: Element | null; __rowFades?: number };
-    return {
-      sameRow: state.__row === document.querySelector('.task-row'),
-      fades: state.__rowFades ?? 0,
-    };
+  // Keep both identities stable but require the refreshed value to render.
+  // A cache hit, an ignored event or an unfinished request cannot pass.
+  const updated = { ...placementTask, title: '后台更新后的任务', version: 2 };
+  const path = `/api/v2/time-points/${point.id}/placements`;
+  await page.route(`**${path}`, (route) =>
+    route.fulfill({ json: { items: [{ ...placement, task: updated }] } }),
+  );
+  const response = page.waitForResponse((res) => new URL(res.url()).pathname === path);
+  const observation = await page.evaluateHandle(() => {
+    const original = (window as CalendarWindow).__enteredRow;
+    let fades = 0;
+    document.addEventListener(
+      'animationstart',
+      (event) => {
+        if (
+          event.animationName === 'm3e-fade-in' &&
+          event.target instanceof Element &&
+          event.target.matches('.task-row')
+        )
+          fades++;
+      },
+      true,
+    );
+    window.dispatchEvent(new Event('devtodo:data-changed'));
+    return () => ({ sameRow: original === document.querySelector('.task-row'), fades });
+  });
+  expect((await response).status()).toBe(200);
+  await expect(row.locator('.task-title')).toHaveText(updated.title);
+  const result = await observation.evaluate(async (read) => {
+    // Flush styles and include a replay still in its stagger delay at commit.
+    const current = document.querySelector('.task-row')!;
+    await Promise.all(current.getAnimations().map((animation) => animation.finished));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    return read();
   });
   expect(result.sameRow).toBe(true);
   expect(result.fades).toBe(0);
