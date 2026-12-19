@@ -406,7 +406,9 @@ export async function convertV1OutboxForV2(db: DevTodoDatabase): Promise<Upgrade
         item.command.startsWith('workflowStage.') ||
         item.command.startsWith('workflowTask.')
       ) {
-        // Already-v2 commands are intentionally kept byte-for-byte.
+        // Already-v2 commands are intentionally kept byte-for-byte so retried
+        // outbox rows preserve the server idempotency receipt hash. The server
+        // tolerates or explicitly rejects legacy folder-status fields.
       } else if (item.command.startsWith('rollover.')) {
         reason = 'v1 rollover 操作不支持直接推送到 v2，已归档为升级待处理项';
       } else if (
@@ -933,7 +935,11 @@ export class SyncEngine {
       return;
     }
     if (!change.snapshot || !isRecord(change.snapshot)) return;
-    await table.put(change.snapshot as never);
+    await table.put(
+      (change.entityType === 'folder'
+        ? withoutFolderLifecycle(change.snapshot)
+        : change.snapshot) as never,
+    );
   }
 
   private async flushDeferredChanges(): Promise<void> {
@@ -1513,7 +1519,9 @@ export class V2SyncEngine {
       async () => {
         const table = v2EntityTable(this.db, conflict.entityType);
         if (!table) throw new Error(`未知同步实体: ${conflict.entityType}`);
-        await table.put(server as never);
+        await table.put(
+          (conflict.entityType === 'folder' ? withoutFolderLifecycle(server) : server) as never,
+        );
         const beforeImage = await captureLocalStateImage(
           this.db,
           item.command,
@@ -1643,7 +1651,7 @@ export class V2SyncEngine {
           // through v1 GET compatibility paths after a v2 snapshot.
           this.db.projects.clear(),
         ]);
-        await this.db.folders.bulkPut(snapshot.folders);
+        await this.db.folders.bulkPut(snapshot.folders.map(withoutFolderLifecycle));
         await this.db.tasks.bulkPut(snapshot.tasks);
         await this.db.notes.bulkPut(snapshot.notes);
         await this.db.taskSteps.bulkPut(snapshot.taskSteps);
@@ -1703,15 +1711,32 @@ export class V2SyncEngine {
             continue;
           if (change.operation === 'delete') {
             if (isRecord(change.snapshot)) {
-              await table.put(change.snapshot as never);
+              await table.put(
+                (change.entityType === 'folder'
+                  ? withoutFolderLifecycle(change.snapshot)
+                  : change.snapshot) as never,
+              );
             } else if (isRecord(current)) {
-              await table.put({
-                ...current,
-                deletedAt: new Date().toISOString(),
-                version: change.entityVersion,
-              } as never);
+              await table.put(
+                (change.entityType === 'folder'
+                  ? withoutFolderLifecycle({
+                      ...current,
+                      deletedAt: new Date().toISOString(),
+                      version: change.entityVersion,
+                    })
+                  : {
+                      ...current,
+                      deletedAt: new Date().toISOString(),
+                      version: change.entityVersion,
+                    }) as never,
+              );
             }
-          } else if (isRecord(change.snapshot)) await table.put(change.snapshot as never);
+          } else if (isRecord(change.snapshot))
+            await table.put(
+              (change.entityType === 'folder'
+                ? withoutFolderLifecycle(change.snapshot)
+                : change.snapshot) as never,
+            );
         }
         // P1-12: Protect unconfirmed local optimistic state by re-applying active after-images
         for (const item of pending) {
@@ -2133,7 +2158,7 @@ function mergedConflictPayload(item: OutboxItem, merged: unknown): Record<string
   if (!isRecord(merged)) throw new Error('合并后的实体内容无效');
   const editableFields: Record<string, readonly string[]> = {
     'project.update': ['name', 'taskPrefix'],
-    'folder.update': ['title', 'status'],
+    'folder.update': ['title'],
     'task.update': ['title', 'projectId', 'category', 'status', 'priority', 'rank'],
     'timePoint.update': ['title'],
     'settings.update': ['timezone', 'weekStartsOn', 'defaultCaptureTarget'],
@@ -2194,17 +2219,9 @@ async function applyMergedOptimisticValue(
   if (item.command === 'folder.update') {
     const current = await db.folders.get(item.entityId);
     if (!current) throw new Error('本地文件夹不存在');
-    const nextStatus =
-      payload['status'] === 'TODO' ||
-      payload['status'] === 'IN_PROGRESS' ||
-      payload['status'] === 'DONE'
-        ? payload['status']
-        : (current.status ?? 'TODO');
     await db.folders.put({
       ...current,
       ...(typeof payload['title'] === 'string' ? { title: payload['title'] } : {}),
-      status: nextStatus,
-      completedAt: nextStatus === 'DONE' ? (current.completedAt ?? now) : null,
       version: version + 1,
       updatedAt: now,
       pendingSync: true,
@@ -2357,6 +2374,20 @@ function earliestBeforeImage(items: OutboxItem[]): LocalStateImage | null {
   return rows.size ? { rows: [...rows.values()] } : null;
 }
 
+/**
+ * Legacy snapshots/change feeds may still carry removed folder lifecycle
+ * fields. New clients ignore and strip them while preserving identity,
+ * hierarchy, versions, timestamps and tombstones.
+ */
+function withoutFolderLifecycle<T>(value: T): T {
+  if (!isRecord(value)) return value;
+  if (!('status' in value || 'completedAt' in value)) return value;
+  const next = { ...value };
+  delete next['status'];
+  delete next['completedAt'];
+  return next as T;
+}
+
 async function replaceV2Snapshot(db: DevTodoDatabase, snapshot: V2SnapshotResult): Promise<void> {
   await Promise.all([
     db.projects.clear(),
@@ -2372,7 +2403,7 @@ async function replaceV2Snapshot(db: DevTodoDatabase, snapshot: V2SnapshotResult
     db.settings.clear(),
     db.deferredChanges.clear(),
   ]);
-  await db.folders.bulkPut(snapshot.folders);
+  await db.folders.bulkPut(snapshot.folders.map(withoutFolderLifecycle));
   await db.tasks.bulkPut(snapshot.tasks);
   await db.notes.bulkPut(snapshot.notes);
   await db.taskSteps.bulkPut(snapshot.taskSteps);

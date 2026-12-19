@@ -263,26 +263,50 @@ describe('TaskDock v2 API and sync protocol', () => {
     });
     expect(rootChildren.statusCode).toBe(200);
     expect(rootChildren.json().items).toHaveLength(1);
-    expect(rootChildren.json().items[0].aggregate).toMatchObject({
-      status: 'TODO',
+    expect(rootChildren.json().items[0].folder).not.toHaveProperty('status');
+    expect(rootChildren.json().items[0].folder).not.toHaveProperty('completedAt');
+    expect(rootChildren.json().items[0].aggregate).toEqual({
       todoCount: 1,
+      inProgressCount: 0,
       doneCount: 1,
       totalCount: 2,
     });
 
-    const folderProgress = await app.inject({
+    const ignoredFolderStatus = await app.inject({
       method: 'PATCH',
       url: `/api/v2/folders/${f1}`,
       headers: headers(),
       payload: { status: 'IN_PROGRESS', baseVersion: 1 },
     });
-    expect(folderProgress.statusCode).toBe(200);
-    expect(folderProgress.json()).toMatchObject({
+    expect(ignoredFolderStatus.statusCode).toBe(200);
+    expect(ignoredFolderStatus.json()).toMatchObject({
       id: f1,
-      status: 'IN_PROGRESS',
-      completedAt: null,
+      title: '根目录',
+      version: 1,
+    });
+    expect(ignoredFolderStatus.json()).not.toHaveProperty('status');
+    const unchangedFolder = await app.inject({
+      method: 'GET',
+      url: `/api/v2/folders/${f1}`,
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(unchangedFolder.json()).toMatchObject({ id: f1, title: '根目录', version: 1 });
+    expect(unchangedFolder.json()).not.toHaveProperty('status');
+
+    const renamedFolder = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/folders/${f1}`,
+      headers: headers(),
+      payload: { title: '根目录已改名', status: 'DONE', baseVersion: 1 },
+    });
+    expect(renamedFolder.statusCode).toBe(200);
+    expect(renamedFolder.json()).toMatchObject({
+      id: f1,
+      title: '根目录已改名',
       version: 2,
     });
+    expect(renamedFolder.json()).not.toHaveProperty('status');
+    expect(renamedFolder.json()).not.toHaveProperty('completedAt');
 
     const updatedRootChildren = await app.inject({
       method: 'GET',
@@ -290,7 +314,6 @@ describe('TaskDock v2 API and sync protocol', () => {
       headers: { authorization: `Bearer ${accessToken}` },
     });
     expect(updatedRootChildren.json().items[0].aggregate).toMatchObject({
-      status: 'IN_PROGRESS',
       todoCount: 1,
       doneCount: 1,
       totalCount: 2,
@@ -303,7 +326,6 @@ describe('TaskDock v2 API and sync protocol', () => {
       payload: {
         item: { kind: 'FOLDER', id: f1 },
         parentFolderId: f2,
-        expectedStatus: 'IN_PROGRESS',
         baseVersion: 2,
       },
     });
@@ -749,6 +771,426 @@ describe('TaskDock v2 API and sync protocol', () => {
     expect(dateUnreach.statusCode).toBe(400);
     expect(dateUnreach.json().code).toBe('VALIDATION_FAILED');
 
+    await app.close();
+  });
+
+  it('keeps stateless folder reads/writes compatible with legacy clients without folder lifecycle', async () => {
+    const { app, accessToken } = await boot();
+    const headers = () => ({
+      authorization: `Bearer ${accessToken}`,
+      'x-client-id': uuidv7(),
+      'idempotency-key': uuidv7(),
+    });
+    const folderId = uuidv7();
+    const secondFolderId = uuidv7();
+    const childFolderId = uuidv7();
+    const taskId = uuidv7();
+
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v2/folders',
+      headers: headers(),
+      payload: { id: folderId, title: '兼容目录', status: 'DONE' },
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).not.toHaveProperty('status');
+    expect(created.json()).not.toHaveProperty('completedAt');
+
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/v2/folders',
+      headers: headers(),
+      payload: { id: secondFolderId, title: '第二个目录', status: 'IN_PROGRESS' },
+    });
+    expect(second.statusCode).toBe(201);
+    const child = await app.inject({
+      method: 'POST',
+      url: '/api/v2/folders',
+      headers: headers(),
+      payload: { id: childFolderId, parentFolderId: folderId, title: '子目录' },
+    });
+    expect(child.statusCode).toBe(201);
+
+    const task = await app.inject({
+      method: 'POST',
+      url: '/api/v2/tasks',
+      headers: headers(),
+      payload: { id: taskId, parentFolderId: folderId, title: '普通任务' },
+    });
+    expect(task.statusCode).toBe(201);
+    expect(task.json().task.status).toBe('TODO');
+
+    const folders = await app.inject({
+      method: 'GET',
+      url: '/api/v2/folders',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(folders.json().items).toHaveLength(3);
+    for (const folder of folders.json().items) {
+      expect(folder).not.toHaveProperty('status');
+      expect(folder).not.toHaveProperty('completedAt');
+    }
+
+    const renameWithStatus = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/folders/${secondFolderId}`,
+      headers: headers(),
+      payload: { title: '改名目录', status: 'DONE', baseVersion: 1 },
+    });
+    expect(renameWithStatus.statusCode).toBe(200);
+    expect(renameWithStatus.json()).toMatchObject({
+      id: secondFolderId,
+      title: '改名目录',
+      version: 2,
+    });
+    expect(renameWithStatus.json()).not.toHaveProperty('status');
+
+    const statusOnly = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/folders/${secondFolderId}`,
+      headers: headers(),
+      payload: { status: 'TODO', baseVersion: 2 },
+    });
+    expect(statusOnly.statusCode).toBe(200);
+    expect(statusOnly.json()).toMatchObject({
+      id: secondFolderId,
+      title: '改名目录',
+      version: 2,
+    });
+    expect(statusOnly.json()).not.toHaveProperty('status');
+    expect(statusOnly.json()).not.toHaveProperty('completedAt');
+    const afterNoop = await app.inject({
+      method: 'GET',
+      url: `/api/v2/folders/${secondFolderId}`,
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(afterNoop.json()).toMatchObject({ title: '改名目录', version: 2 });
+
+    // Legacy folder moves carry an ignored expectedStatus; new folder moves
+    // omit it. Task moves still require the task status guard.
+    const movedWithLegacyStatus = await app.inject({
+      method: 'POST',
+      url: '/api/v2/tree/items/move',
+      headers: headers(),
+      payload: {
+        item: { kind: 'FOLDER', id: secondFolderId },
+        parentFolderId: null,
+        before: { kind: 'FOLDER', id: folderId },
+        expectedStatus: 'DONE',
+        baseVersion: 2,
+      },
+    });
+    expect(movedWithLegacyStatus.statusCode).toBe(200);
+    expect(movedWithLegacyStatus.json().folder).not.toHaveProperty('status');
+    const rootAfterMove = await app.inject({
+      method: 'GET',
+      url: '/api/v2/tree/children?parentFolderId=root',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(
+      rootAfterMove
+        .json()
+        .items.filter((item: { kind: string }) => item.kind === 'FOLDER')
+        .map((item: { folder: { id: string } }) => item.folder.id),
+    ).toEqual([secondFolderId, folderId]);
+    const folderAfterMove = await app.inject({
+      method: 'GET',
+      url: `/api/v2/folders/${folderId}`,
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    const movedWithoutStatus = await app.inject({
+      method: 'POST',
+      url: '/api/v2/tree/items/move',
+      headers: headers(),
+      payload: {
+        item: { kind: 'FOLDER', id: folderId },
+        parentFolderId: null,
+        before: { kind: 'FOLDER', id: secondFolderId },
+        baseVersion: folderAfterMove.json().version,
+      },
+    });
+    expect(movedWithoutStatus.statusCode).toBe(200);
+    expect(movedWithoutStatus.json().folder).not.toHaveProperty('status');
+
+    const taskWithoutStatus = await app.inject({
+      method: 'POST',
+      url: '/api/v2/tree/items/move',
+      headers: headers(),
+      payload: {
+        item: { kind: 'TASK', id: taskId },
+        parentFolderId: childFolderId,
+        baseVersion: 1,
+      },
+    });
+    expect(taskWithoutStatus.statusCode).toBe(400);
+    const taskWrongStatus = await app.inject({
+      method: 'POST',
+      url: '/api/v2/tree/items/move',
+      headers: headers(),
+      payload: {
+        item: { kind: 'TASK', id: taskId },
+        parentFolderId: childFolderId,
+        expectedStatus: 'DONE',
+        baseVersion: 1,
+      },
+    });
+    expect(taskWrongStatus.statusCode).toBe(409);
+    expect(taskWrongStatus.json().code).toBe('VERSION_CONFLICT');
+
+    // Legacy Android reads receive a derived, read-only compatibility status;
+    // requests announcing the stateless folder model receive none.
+    const legacyTree = await app.inject({
+      method: 'GET',
+      url: '/api/v2/tree/children?parentFolderId=root',
+      headers: { authorization: `Bearer ${accessToken}`, 'x-client-platform': 'android' },
+    });
+    expect(legacyTree.statusCode).toBe(200);
+    const legacyFolder = legacyTree
+      .json()
+      .items.find((item: { kind: string }) => item.kind === 'FOLDER');
+    expect(legacyFolder.folder).toMatchObject({ id: folderId, status: 'TODO', completedAt: null });
+    expect(legacyFolder.aggregate).toMatchObject({
+      status: 'TODO',
+      todoCount: 1,
+      totalCount: 1,
+    });
+    const newAndroidTree = await app.inject({
+      method: 'GET',
+      url: '/api/v2/tree/children?parentFolderId=root',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'x-client-platform': 'android',
+        'x-taskdock-folder-model': 'stateless-v1',
+      },
+    });
+    const newFolder = newAndroidTree
+      .json()
+      .items.find((item: { kind: string }) => item.kind === 'FOLDER');
+    expect(newFolder.folder).not.toHaveProperty('status');
+    expect(newFolder.folder).not.toHaveProperty('completedAt');
+    expect(newFolder.aggregate).not.toHaveProperty('status');
+
+    const legacyWebTree = await app.inject({
+      method: 'GET',
+      url: '/api/v2/tree/children?parentFolderId=root',
+      headers: { authorization: `Bearer ${accessToken}`, 'sec-fetch-mode': 'cors' },
+    });
+    const legacyWebFolder = legacyWebTree
+      .json()
+      .items.find((item: { kind: string }) => item.kind === 'FOLDER');
+    expect(legacyWebFolder.folder).toMatchObject({ id: folderId, status: 'TODO' });
+    expect(legacyWebFolder.aggregate).toMatchObject({ status: 'TODO' });
+    const newWebTree = await app.inject({
+      method: 'GET',
+      url: '/api/v2/tree/children?parentFolderId=root',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'sec-fetch-mode': 'cors',
+        'x-taskdock-folder-model': 'stateless-v1',
+      },
+    });
+    const newWebFolder = newWebTree
+      .json()
+      .items.find((item: { kind: string }) => item.kind === 'FOLDER');
+    expect(newWebFolder.folder).not.toHaveProperty('status');
+    expect(newWebFolder.aggregate).not.toHaveProperty('status');
+
+    // Sync push accepts legacy create/move shapes and acknowledges status-only
+    // updates without changing data; snapshots stay free of lifecycle fields.
+    const legacyPush = await app.inject({
+      method: 'POST',
+      url: '/api/v2/sync/push',
+      headers: { authorization: `Bearer ${accessToken}`, 'x-client-id': uuidv7() },
+      payload: {
+        protocolVersion: 2,
+        clientId: uuidv7(),
+        mutations: [
+          {
+            mutationId: uuidv7(),
+            command: 'folder.update',
+            entityId: secondFolderId,
+            baseVersion: 2,
+            occurredAt: new Date().toISOString(),
+            payload: { status: 'DONE' },
+          },
+          {
+            mutationId: uuidv7(),
+            command: 'folder.create',
+            entityId: uuidv7(),
+            baseVersion: null,
+            occurredAt: new Date().toISOString(),
+            payload: { parentFolderId: null, title: '同步旧目录', status: 'IN_PROGRESS' },
+          },
+          {
+            mutationId: uuidv7(),
+            command: 'tree.move',
+            entityId: folderId,
+            baseVersion: 3,
+            occurredAt: new Date().toISOString(),
+            payload: {
+              item: { kind: 'FOLDER', id: folderId },
+              parentFolderId: null,
+              before: { kind: 'FOLDER', id: secondFolderId },
+              expectedStatus: 'DONE',
+            },
+          },
+        ],
+      },
+    });
+    expect(legacyPush.statusCode).toBe(200);
+    expect(legacyPush.json().results.map((result: { status: string }) => result.status)).toEqual([
+      'applied',
+      'applied',
+      'applied',
+    ]);
+    expect(legacyPush.json().results[0].result).toMatchObject({ id: secondFolderId });
+    expect(legacyPush.json().results[0].result).not.toHaveProperty('status');
+    expect(legacyPush.json().results[2].result.folder).not.toHaveProperty('status');
+
+    const snapshot = await app.inject({
+      method: 'GET',
+      url: '/api/v2/sync/snapshot',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(snapshot.statusCode).toBe(200);
+    for (const folder of snapshot.json().folders) {
+      expect(folder).not.toHaveProperty('status');
+      expect(folder).not.toHaveProperty('completedAt');
+    }
+    expect(snapshot.json().tasks).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: taskId, status: 'TODO' })]),
+    );
+    await app.close();
+  });
+
+  it('acknowledges a legacy status-only folder.update queue without mutation or blocking the batch', async () => {
+    const { app, accessToken } = await boot();
+    const headers = () => ({
+      authorization: `Bearer ${accessToken}`,
+      'x-client-id': uuidv7(),
+      'idempotency-key': uuidv7(),
+    });
+    const folderId = uuidv7();
+    const taskId = uuidv7();
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v2/folders',
+      headers: headers(),
+      payload: { id: folderId, title: '旧队列目录' },
+    });
+    expect(created.statusCode).toBe(201);
+    const before = await app.inject({
+      method: 'GET',
+      url: '/api/v2/sync/status',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    const clientId = uuidv7();
+    const statusMutation = {
+      mutationId: uuidv7(),
+      command: 'folder.update',
+      entityId: folderId,
+      baseVersion: 1,
+      occurredAt: new Date().toISOString(),
+      payload: { status: 'DONE' },
+    };
+    const createMutation = {
+      mutationId: uuidv7(),
+      command: 'task.create',
+      entityId: taskId,
+      baseVersion: null,
+      occurredAt: new Date().toISOString(),
+      payload: { parentFolderId: folderId, title: '同批合法任务' },
+    };
+    const push = () =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v2/sync/push',
+        headers: { authorization: `Bearer ${accessToken}`, 'x-client-id': clientId },
+        payload: {
+          protocolVersion: 2,
+          clientId,
+          mutations: [statusMutation, createMutation],
+        },
+      });
+    const first = await push();
+    expect(first.statusCode).toBe(200);
+    expect(first.json().results).toMatchObject([
+      {
+        mutationId: statusMutation.mutationId,
+        status: 'applied',
+        replayed: false,
+        result: { id: folderId, title: '旧队列目录', version: 1 },
+      },
+      {
+        mutationId: createMutation.mutationId,
+        status: 'applied',
+        replayed: false,
+        result: { task: { id: taskId, status: 'TODO', parentFolderId: folderId } },
+      },
+    ]);
+    expect(first.json().results[0].result).not.toHaveProperty('status');
+    expect(first.json().results[0].result).not.toHaveProperty('completedAt');
+
+    const folderAfter = await app.inject({
+      method: 'GET',
+      url: `/api/v2/folders/${folderId}`,
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(folderAfter.json()).toMatchObject({
+      id: folderId,
+      title: '旧队列目录',
+      version: 1,
+    });
+
+    const pull = await app.inject({
+      method: 'GET',
+      url: `/api/v2/sync/pull?cursor=${before.json().cursor}&limit=100`,
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(pull.statusCode).toBe(200);
+    const changes = pull.json().changes as Array<{
+      entityType: string;
+      entityId: string;
+      snapshot?: Record<string, unknown>;
+    }>;
+    expect(
+      changes.some((change) => change.entityType === 'task' && change.entityId === taskId),
+    ).toBe(true);
+    expect(
+      changes.some((change) => change.entityType === 'folder' && change.entityId === folderId),
+    ).toBe(false);
+    for (const change of changes) {
+      if (change.entityType !== 'folder') continue;
+      expect(change.snapshot).not.toHaveProperty('status');
+      expect(change.snapshot).not.toHaveProperty('completedAt');
+    }
+
+    const replay = await push();
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().results).toMatchObject([
+      {
+        mutationId: statusMutation.mutationId,
+        status: 'applied',
+        replayed: true,
+        result: { id: folderId, title: '旧队列目录', version: 1 },
+      },
+      {
+        mutationId: createMutation.mutationId,
+        status: 'applied',
+        replayed: true,
+      },
+    ]);
+    expect(replay.json().results[0].result).not.toHaveProperty('status');
+    const snapshot = await app.inject({
+      method: 'GET',
+      url: '/api/v2/sync/snapshot',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(snapshot.json().folders).toEqual([
+      expect.objectContaining({ id: folderId, title: '旧队列目录', version: 1 }),
+    ]);
+    expect(snapshot.json().folders[0]).not.toHaveProperty('status');
+    expect(snapshot.json().tasks).toHaveLength(1);
     await app.close();
   });
 });

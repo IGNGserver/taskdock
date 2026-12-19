@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
   FolderDto,
-  FolderStatus,
   PlacementDto,
   TaskDetailV2Dto,
   TaskStatus,
@@ -223,7 +222,7 @@ function fail(code: string, message: string, details?: unknown): CallToolResult 
 
 export const TASKDOCK_MCP_INSTRUCTIONS = [
   "TaskDock is the signed-in user's personal task workbench.",
-  'Tasks live in a single folder tree (folders are the project grouping), have exactly one status (TODO, IN_PROGRESS, DONE), one Markdown note, ordered steps, and can be placed on DATE or EVENT time points (placements).',
+  'Tasks live in a single folder tree. Folders only organize tasks/projects and have no status, lifecycle, or status field/action; tasks have exactly one status (TODO, IN_PROGRESS, DONE), one Markdown note, ordered steps, and can be placed on DATE or EVENT time points (placements).',
   'TaskDock v2 has no priority, due reminders, recurrence, tags, assignees, or batch operations. Never invent or pass those fields; schemas are strict. Priority/reminder/recurrence are not available as tools.',
   'There is no permanent delete or folder tree delete tool in this MCP server. To complete a task use update_task with status DONE; to reopen use TODO or IN_PROGRESS.',
   'Read first: call list_folders, list_time_points, search_tasks, or get_task to obtain exact UUIDs and baseVersion values. Writes that edit existing entities require the current baseVersion (task.version, note.version, step.version, placement.version).',
@@ -296,7 +295,7 @@ export function registerTaskDockTools(server: McpServer, runtime: TaskDockMcpRun
     {
       title: 'List TaskDock folders',
       description:
-        "List the user's TaskDock folders (project-like containers in the folder tree). Use folder ids as folderId/parentFolderId in task and folder tools.",
+        "List the user's TaskDock folders (organizational containers only, with no status or lifecycle). Use folder ids as folderId/parentFolderId in task and folder tools.",
       inputSchema: z.object({}).strict(),
       scope: MCP_READ_SCOPE,
     },
@@ -314,7 +313,6 @@ export function registerTaskDockTools(server: McpServer, runtime: TaskDockMcpRun
           id: folder.id,
           parentFolderId: folder.parentFolderId,
           title: folder.title,
-          status: folder.status ?? 'TODO',
           path: folderPathOf(folders, folder.id),
           version: folder.version,
         }));
@@ -630,7 +628,7 @@ export function registerTaskDockTools(server: McpServer, runtime: TaskDockMcpRun
     {
       title: 'Create TaskDock folder',
       description:
-        'Create a folder (project-like group) in the folder tree. Folders have an explicit status (TODO default) independent of tasks inside them.',
+        'Create a folder (organizational group) in the folder tree. Folders have no status or lifecycle and only group tasks and nested folders.',
       inputSchema: z
         .object({
           title: z.string().trim().min(1).max(160).describe('Folder title.'),
@@ -638,16 +636,12 @@ export function registerTaskDockTools(server: McpServer, runtime: TaskDockMcpRun
             .nullable()
             .optional()
             .describe('Parent folder UUID, or null/omitted for the root.'),
-          status: z
-            .enum(['TODO', 'IN_PROGRESS', 'DONE'])
-            .optional()
-            .describe('Optional explicit folder status (default TODO).'),
           idempotencyKey: idempotencyKeySchema,
         })
         .strict(),
       scope: MCP_WRITE_SCOPE,
     },
-    async ({ title, parentFolderId, status, idempotencyKey }) => {
+    async ({ title, parentFolderId, idempotencyKey }) => {
       const id = createdEntityId(runtime, 'create_folder', idempotencyKey, 'folder');
       const result = await runtime.backend.applyMutation(runtime.ownerId, runtime.connectionId, {
         mutationId: mutationIdFor(runtime, 'create_folder', idempotencyKey, id),
@@ -657,7 +651,6 @@ export function registerTaskDockTools(server: McpServer, runtime: TaskDockMcpRun
         payload: {
           parentFolderId: parentFolderId ?? null,
           title,
-          ...(status === undefined ? {} : { status }),
         },
       });
       return result.result;
@@ -892,4 +885,4 @@ export function expectedScopesForTool(tool: string): readonly McpScope[] {
 }
 
 // Exported type guards keep API adapters aligned with the contract enums.
-export type { FolderStatus, TaskStatus };
+export type { TaskStatus };

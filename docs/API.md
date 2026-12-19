@@ -4,9 +4,9 @@
 
 ## v2 资源
 
-v2 不再把 Project/Inbox/category/priority 作为产品模型。`GET /api/v2/tree/children` 返回 Folder 与 Task 的混合直接子项；Folder 的 `status` 是文件夹自身持有的显式三态（默认 `TODO`），`aggregate` 里的 `todoCount/inProgressCount/doneCount/totalCount` 由后代 Task 派生，排序状态顺序为 `IN_PROGRESS → TODO → DONE`。`POST /api/v2/tree/items/move` 使用 `baseVersion`、状态快照和前后锚点保护循环、目标父级以及并发排序冲突。
+v2 不再把 Project/Inbox/category/priority 作为产品模型。`GET /api/v2/tree/children` 返回 Folder 与 Task 的混合直接子项：Folder 只是组织容器，没有 `status`/`completedAt` 生命周期或状态选择器；`aggregate` 只含由后代 Task 派生的 `todoCount/inProgressCount/doneCount/totalCount`。直接子项先按文件夹 rank/id 列出文件夹，再按 `IN_PROGRESS → TODO → DONE`、rank、id 列出任务。`POST /api/v2/tree/items/move` 使用 `baseVersion` 和前后锚点保护循环、目标父级以及并发排序冲突；Task 移动继续用 `expectedStatus` 校验任务状态分组，Folder 移动不需要也不校验状态（旧客户端附带的 legacy `expectedStatus` 会被忽略）。
 
-目录分页：`GET /api/v2/tree/children?parentFolderId=root&limit=100`，`limit` 为 1–200；下一页携带响应的 `nextCursor`，末页为 `null`。游标绑定账户、父目录及账户版本；中途发生写入返回 HTTP 410 `SYNC_CURSOR_EXPIRED`，调用方应保留已展示内容并提供从第一页重新加载，不自动无限重试。排序键为状态组、整数 rank、类型（文件夹优先）、ID。未指定 `limit` 的旧客户端继续得到全部直接子项。
+目录分页：`GET /api/v2/tree/children?parentFolderId=root&limit=100`，`limit` 为 1–200；下一页携带响应的 `nextCursor`，末页为 `null`。游标绑定账户、父目录及账户版本；中途发生写入返回 HTTP 410 `SYNC_CURSOR_EXPIRED`，调用方应保留已展示内容并提供从第一页重新加载，不自动无限重试。排序键为分组（文件夹组 0，任务状态组 IN_PROGRESS/TODO/DONE 依次为 1/2/3）、整数 rank、类型（文件夹优先）、ID。游标格式已升级为 `d2`；前版排序键签发的 `d1` 游标即使账户 revision 未变化也会返回 HTTP 410 `SYNC_CURSOR_EXPIRED`，调用方必须从第一页重载而不能复用。未指定 `limit` 的旧客户端继续得到全部直接子项。
 
 `GET /api/v2/tasks/{id}?view=summary` 只返回 `{ task }`，用于状态切换后保持当前行的位置，不读取备注或关系；省略 `view` 继续返回原有详情。
 
@@ -19,6 +19,12 @@ PostgreSQL 的目录、文件夹选择器及面包屑读取不调用全账户 `p
 `GET /api/v2/tasks?q=...` 支持按任务标题、引用 ID 或备注内容搜索。Task 详情通过 `GET /api/v2/tasks/:id` 聚合 Note、独立 TaskStep、Placement、Workflow Membership 和 Folder path；每个 Placement 同时返回可直接展示的 `timePoint` 日期/事件信息。日期与 Event/Placement 使用 `/time-points`、`/placements` v2 路由；Workflow、Stage、Membership 使用 `/workflows`、`/workflow-stages` 和 `/workflow-memberships`。同一 Task 可以加入多个 Workflow，但同一 Workflow 只能有一个活动 Membership。
 
 v2 设置通过 `/api/v2/settings` 保存 `ROOT/RECENT_FOLDER` 目标；`GET /api/v2/status` 返回 `schemaVersion: 2`、支持的 API/sync 版本和 `minClientVersion`。v2 写入继续要求 `Idempotency-Key`、`X-Client-Id` 和适用的 `baseVersion`。
+
+## 文件夹状态移除与兼容
+
+- Folder 创建/更新只接受 `parentFolderId/title/baseVersion`；不要求、不保存，默认也不返回 `status`/`completedAt`。旧客户端在创建或重命名夹带 `status` 时按当前组织语义处理；仅携带废弃 `status` 的 `PATCH /folders/:id` 或 `folder.update` 会幂等确认成功但不改文件夹数据、版本、change feed 或同步游标，也不阻塞同批合法操作。
+- **不新增数据库迁移，也不删除或改写旧字段**：既有 PostgreSQL/MySQL schema 的 folders `status`（默认 `TODO`）与 `completed_at`（可空）原样保留为兼容遗留数据；新代码的插入省略这两列（由既有默认值兼容创建目录），更新不触碰它们，读取/快照/目录查询不选择也不公开它们，且不再按它们排序或转换状态。旧同步快照中的 legacy 字段由新客户端忽略。
+- 旧版 Android（请求头 `X-Client-Platform: android` 且未带 `X-TaskDock-Folder-Model: stateless-v1`）和旧版浏览器请求（带 `Sec-Fetch-Mode` 且未带新模型头）请求目录页时，服务端在响应中附带只读派生的兼容 `folder.status`/`aggregate.status` 供其解码/分组；新版 Android/Web、REST 默认响应与 MCP 均不包含这些字段，也不发送文件夹状态。
 
 ## 认证
 

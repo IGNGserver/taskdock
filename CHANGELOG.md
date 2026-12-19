@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- 目录树中的文件夹只负责组织项目和任务，移除文件夹独立状态、状态选择器、标签与切换操作；任务自身的三态（含「待开始」）全部保留，已有文件夹、层级、任务与历史不丢失、不重分类。
+- 保持向前兼容与可回滚：不新增数据库迁移，也不删除或改写旧字段。PostgreSQL/MySQL 既有 folders `status`/`completed_at` 默认列与 Android Room 既有 schema 原样保留为兼容遗留数据；新代码的目录插入/读取/排序/更新不依赖或公开这些字段，任务与历史不变。
+- 兼容旧客户端与旧队列：创建/重命名夹带的 legacy 文件夹 `status` 被忽略，仅携带废弃状态的 `folder.update`/`PATCH /folders/:id` 幂等确认成功且不改数据、不阻塞同批合法操作；旧版 Android/Web 目录响应附带只读派生兼容字段，旧 `expectedStatus` 文件夹移动被忽略；新 Web/Android/API/MCP 不再要求或发送文件夹状态。
+- 目录分页游标升级为 `d2`；前版 `d1` 游标即使账户 revision 相同也返回 `SYNC_CURSOR_EXPIRED`，要求从首屏重载，避免排序键变化造成漏项或重复。
+
 ## 2.1.0
 
 - TaskDock 支持为私有 MCPHub 创建绑定当前 Owner 的专用令牌：默认只读，可授权写入、设置到期并随时撤销。令牌明文仅显示一次，应只保存在私有 MCPHub 服务端；原有 OAuth 和本地 stdio 方式继续可用。

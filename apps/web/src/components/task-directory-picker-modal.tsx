@@ -1,4 +1,4 @@
-import type { FolderDto, TaskStatus, TreeItemDto, TreeTaskDto } from '@devtodo/contracts';
+import type { FolderDto, TreeItemDto, TreeTaskDto } from '@devtodo/contracts';
 import {
   Check,
   ChevronRight,
@@ -26,14 +26,6 @@ import {
   SearchBar,
   TextField,
 } from './m3e/index.js';
-
-function taskStatusLabel(status: TaskStatus): string {
-  return status === 'IN_PROGRESS' ? '进行中' : status === 'DONE' ? '已完成' : '待开始';
-}
-
-function taskStatusClass(status: TaskStatus): string {
-  return status === 'IN_PROGRESS' ? 'in-progress' : status === 'DONE' ? 'done' : 'todo';
-}
 
 export interface TaskDirectoryPickerModalProps {
   title: string;
@@ -292,16 +284,9 @@ export function TaskDirectoryPickerModal({
         leading={<Folder size={20} />}
         headline={item.folder.title}
         supporting={
-          <>
-            <Chip
-              kind="assist"
-              label={taskStatusLabel(item.aggregate.status)}
-              className={`m3e-chip--task-status m3e-chip--task-status-${taskStatusClass(item.aggregate.status)}`}
-            />
-            <span className="tree-count">
-              {item.aggregate.doneCount}/{item.aggregate.totalCount} 已完成
-            </span>
-          </>
+          <span className="tree-count">
+            {item.aggregate.doneCount}/{item.aggregate.totalCount} 已完成
+          </span>
         }
         trailing={<ChevronRight size={16} aria-hidden="true" />}
         ariaLabel={`打开文件夹 ${item.folder.title}`}

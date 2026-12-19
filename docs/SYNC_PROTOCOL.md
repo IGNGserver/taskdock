@@ -22,6 +22,10 @@ cursor 是不透明十进制字符串。Pull 返回完整实体快照或 tombsto
 
 `GET /api/v2/sync/snapshot` 返回 Folder、Task、Note、TaskStep、TimePoint、Placement、Workflow、Stage、Membership、Settings 的一次一致性快照和对应游标。客户端在一个 IndexedDB/Room 事务中替换 v2 实体，先保留 outbox/conflict/deferred change，再重放 pending after-image；删除 change 保留 tombstone，不物理清除以免破坏恢复和冲突审计。v1 snapshot 不得冒充 v2 snapshot。
 
+## 文件夹状态移除兼容
+
+文件夹只用于组织，不参与状态同步。新客户端的 `folder.create/folder.update` 不再发送 `status`，`tree.move` 只在移动 Task 时发送 `expectedStatus`；旧客户端在创建/重命名夹带 `status` 时不会改变文件夹生命周期，仅含废弃 `status` 的 `folder.update` 会幂等返回 applied、不写数据/版本/change feed/cursor，也不阻塞同批合法操作；旧客户端移动文件夹时携带的 `expectedStatus` 被忽略，不会阻断排序。旧快照中的文件夹 `status` 字段由新客户端忽略，数据库/Room 旧字段保留但不读取、不写入、不删除。目录分页 `d1` 游标（旧排序键）一律按过期处理并返回 `SYNC_CURSOR_EXPIRED`，即使 revision 没变也必须从首屏重载。
+
 ## 冲突
 
 版本不匹配时保留本地意图和服务端快照，不静默覆盖。Note UI 应提供采用本地、采用服务器、合并后保存；Task/Project/TimePoint 展示冲突字段。活动 Placement 重复视为幂等成功；已删除实体上的更新需由用户选择恢复应用或丢弃。

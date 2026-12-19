@@ -47,10 +47,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * a folder and swiping back run through Navigation Compose's predictive back
  * with the same M3 Expressive transitions as the rest of the app.
  *
- * Status edits paint the row in place: the circle answers the tap immediately,
- * but the row keeps the group and order it had when the directory was opened.
- * The pins are released when the user re-enters the directory (a new route
- * entry) or performs a structural edit such as moving or deleting a row.
+ * Task status edits paint the row in place: the circle answers the tap
+ * immediately, but the row keeps the group and order it had when the directory
+ * was opened. Folders only organize tasks (no status or lifecycle) and are
+ * always drawn first by rank. The pins are released when the user re-enters
+ * the directory (a new route entry) or performs a structural edit.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,13 +97,10 @@ fun TreeScreen(
     val visibleCounts = if (directory?.initialized == true)
         com.devtodo.app.data.local.DirectoryCounts(tasks.size, tasks.count { it.status == TaskStatus.DONE }) else counts
 
-    fun groupingStatus(row: TreeRow): TaskStatus = treeGroupingStatus(row, groupPins)
+    fun groupingStatus(row: TreeRow): TaskStatus? = treeGroupingStatus(row, groupPins)
 
     fun displayTask(row: TreeRow): TaskEntity? =
         row.task?.let { task -> statusOverrides[task.id]?.let { task.copy(status = it) } ?: task }
-
-    fun displayFolder(row: TreeRow): FolderEntity? =
-        row.folder?.let { folder -> statusOverrides[folder.id]?.let { folder.copy(status = it) } ?: folder }
 
     fun releasePins() {
         statusOverrides.clear()
@@ -111,9 +109,7 @@ fun TreeScreen(
     }
 
     val baseRows = remember(folders, tasks, aggregates, directory, loadProgress.complete) {
-        val serverAggregates = directory?.aggregates.orEmpty().mapValues { (_, value) ->
-            TaskStatus.valueOf(value.status.name) to value.totalCount
-        }
+        val serverAggregates = directory?.aggregates.orEmpty().mapValues { (_, value) -> value.totalCount }
         buildTreeRows(folders, tasks, if (loadProgress.complete) serverAggregates + aggregates else aggregates + serverAggregates)
     }
     // While a status edit is pending the locked order wins, so a background sync
@@ -136,21 +132,14 @@ fun TreeScreen(
         val task = row.task ?: return
         if (orderLock == null) orderLock = rows.map { "${it.kind}:${it.id}" }
         statusOverrides[task.id] = nextStatus
-        if (task.id !in groupPins) groupPins[task.id] = row.status
+        if (task.id !in groupPins) groupPins[task.id] = row.status ?: task.status
         viewModel.updateTaskStatus(task, nextStatus)
     }
 
-    fun changeFolderStatus(row: TreeRow, nextStatus: TaskStatus) {
-        val folder = row.folder ?: return
-        if (orderLock == null) orderLock = rows.map { "${it.kind}:${it.id}" }
-        statusOverrides[folder.id] = nextStatus
-        if (folder.id !in groupPins) groupPins[folder.id] = row.status
-        viewModel.updateFolderStatusV2(folder, nextStatus)
-    }
-
     fun moveAdjacent(row: TreeRow, direction: Int) {
-        val status = groupingStatus(row)
-        val siblings = rows.filter { groupingStatus(it) == status }
+        val status = if (row.kind == "TASK") groupingStatus(row) else null
+        val siblings = if (row.kind == "FOLDER") rows.filter { it.kind == "FOLDER" }
+            else rows.filter { it.kind == "TASK" && groupingStatus(it) == status }
         val index = siblings.indexOfFirst { it.id == row.id }
         val target = siblings.getOrNull(index + direction) ?: return
         releasePins()
@@ -158,7 +147,7 @@ fun TreeScreen(
             kind = row.kind,
             id = row.id,
             parentFolderId = folderId,
-            expectedStatus = row.status,
+            expectedStatus = if (row.kind == "TASK") row.status else null,
             beforeId = if (direction < 0) target.id else null,
             afterId = if (direction > 0) target.id else null,
             baseVersion = row.version,
@@ -293,7 +282,7 @@ fun TreeScreen(
         },
     ) { padding ->
         val visibleRows = rows.filter {
-            it.folder != null || groupingStatus(it) != TaskStatus.DONE || showCompleted
+            it.kind == "FOLDER" || groupingStatus(it) != TaskStatus.DONE || showCompleted
         }
         val completedCount = counts.done
 
@@ -359,8 +348,10 @@ fun TreeScreen(
                     }
                     // Directory rows
                     itemsIndexed(rows, key = { _, row -> "${row.kind}:${row.id}" }) { rowIndex, row ->
-                        val status = groupingStatus(row)
-                        val siblings = rows.filter { groupingStatus(it) == status }
+                        val isFolder = row.kind == "FOLDER"
+                        val status = if (isFolder) null else groupingStatus(row)
+                        val siblings = if (isFolder) rows.filter { it.kind == "FOLDER" }
+                            else rows.filter { it.kind == "TASK" && groupingStatus(it) == status }
                         val index = siblings.indexOfFirst { it.id == row.id }
                         val actions = listOf(
                             RowAction("上移", enabled = index > 0) { moveAdjacent(row, -1) },
@@ -369,36 +360,32 @@ fun TreeScreen(
                         )
 
                         AnimatedVisibility(
-                            visible = row.folder != null || status != TaskStatus.DONE || showCompleted,
+                            visible = isFolder || status != TaskStatus.DONE || showCompleted,
                             modifier = Modifier.animateItem(),
                             enter = fadeIn(TaskDockMotion.springEffectsFast()) + expandVertically(TaskDockMotion.springSpatial()),
                             exit = fadeOut(TaskDockMotion.springEffectsFast()) + shrinkVertically(TaskDockMotion.springSpatial()),
                         ) {
                             Column {
-                                val startsStatusGroup = rowIndex == 0 || groupingStatus(rows[rowIndex - 1]) != status
-                                if (folderId != null && startsStatusGroup) {
-                                    SectionHeading("${taskStatusLabel(status)} · ${siblings.size}")
+                                if (folderId != null) {
+                                    val startsGroup = if (isFolder) {
+                                        rowIndex == 0 || rows[rowIndex - 1].kind != "FOLDER"
+                                    } else {
+                                        rowIndex == 0 || rows[rowIndex - 1].kind == "FOLDER" ||
+                                            groupingStatus(rows[rowIndex - 1]) != status
+                                    }
+                                    if (startsGroup) {
+                                        if (isFolder) SectionHeading("目录 · ${siblings.size}")
+                                        else SectionHeading("${taskStatusLabel(status ?: TaskStatus.TODO)} · ${siblings.size}")
+                                    }
                                 }
 
-                                if (row.folder != null) {
-                                    val folder = displayFolder(row)!!
-                                    val folderStatus = folder.status
-
+                                if (isFolder) {
+                                    val folder = row.folder!!
                                     ExpressiveFolderCard(
                                         folder = folder,
                                         itemCount = row.taskCount,
                                         onClick = { onOpenFolder(folder.id) },
-                                        actions = listOf(
-                                            RowAction("设为待开始", enabled = folderStatus != TaskStatus.TODO) {
-                                                changeFolderStatus(row, TaskStatus.TODO)
-                                            },
-                                            RowAction("设为进行中", enabled = folderStatus != TaskStatus.IN_PROGRESS) {
-                                                changeFolderStatus(row, TaskStatus.IN_PROGRESS)
-                                            },
-                                            RowAction("设为已完成", enabled = folderStatus != TaskStatus.DONE) {
-                                                changeFolderStatus(row, TaskStatus.DONE)
-                                            },
-                                        ) + actions + listOf(
+                                        actions = actions + listOf(
                                             RowAction("重命名") { editingFolder = folder },
                                             RowAction("删除目录树", destructive = true) {
                                                 pendingDeleteFolder = folder
@@ -607,7 +594,7 @@ fun TreeScreen(
                                 row.kind,
                                 row.id,
                                 null,
-                                row.status,
+                                if (row.kind == "TASK") row.status else null,
                                 baseVersion = row.version,
                             )
                             pendingMoveRow = null
@@ -624,7 +611,7 @@ fun TreeScreen(
                                     row.kind,
                                     row.id,
                                     target.id,
-                                    row.status,
+                                    if (row.kind == "TASK") row.status else null,
                                     baseVersion = row.version,
                                 )
                                 pendingMoveRow = null
@@ -912,24 +899,24 @@ internal data class TreeRow(
     val id: String,
     val folder: FolderEntity? = null,
     val task: TaskEntity? = null,
-    val status: TaskStatus,
+    val status: TaskStatus? = null,
     val version: Long,
     val rank: String,
     val taskCount: Int = 0,
 )
 
 /**
- * The group a row is drawn in. A task the user just re-statused keeps the
- * status the directory was loaded with, so it only changes group on the next
- * visit (the web directory pins rows the same way).
+ * The task status group a row is drawn in. Folders have no status/lifecycle
+ * and return null. A task the user just re-statused keeps its pinned group
+ * until the directory is opened again (the web directory pins rows similarly).
  */
-internal fun treeGroupingStatus(row: TreeRow, groupPins: Map<String, TaskStatus>): TaskStatus =
-    groupPins[row.id] ?: row.status
+internal fun treeGroupingStatus(row: TreeRow, groupPins: Map<String, TaskStatus>): TaskStatus? =
+    if (row.kind == "TASK") groupPins[row.id] ?: row.task?.status ?: row.status else null
 
 /**
- * Rows in draw order: default grouping by status then rank, unless an order
- * lock taken before a status edit is still holding the previous slots. Rows
- * that appeared after the lock are appended rather than dropped.
+ * Rows in draw order: folders first by rank, then tasks by status group and
+ * rank, unless an order lock taken before a task status edit is still holding
+ * the previous slots. Rows that appeared after the lock are appended.
  */
 internal fun resolveTreeRows(
     baseRows: List<TreeRow>,
@@ -939,9 +926,9 @@ internal fun resolveTreeRows(
     fun rowKey(row: TreeRow) = "${row.kind}:${row.id}"
     val defaultRows = baseRows.sortedWith(
         compareBy<TreeRow>(
-            { statusOrder(treeGroupingStatus(it, groupPins)) },
-            { it.rank.toBigInteger() },
             { if (it.kind == "FOLDER") 0 else 1 },
+            { if (it.kind == "FOLDER") 0 else statusOrder(treeGroupingStatus(it, groupPins) ?: TaskStatus.TODO) },
+            { it.rank.toBigInteger() },
             { it.id },
         )
     )
@@ -957,19 +944,17 @@ internal fun resolveTreeRows(
 private fun buildTreeRows(
     folders: List<FolderEntity>,
     tasks: List<TaskEntity>,
-    aggregates: Map<String, Pair<TaskStatus, Int>>,
+    aggregates: Map<String, Int>,
 ): List<TreeRow> {
     val folderRows =
         folders.map { folder ->
-            val aggregate = aggregates[folder.id] ?: (folder.status to 0)
             TreeRow(
                 "FOLDER",
                 folder.id,
                 folder = folder,
-                status = folder.status,
                 version = folder.version,
                 rank = folder.rank,
-                taskCount = aggregate.second,
+                taskCount = aggregates[folder.id] ?: 0,
             )
         }
     val taskRows =
@@ -984,32 +969,6 @@ private fun buildTreeRows(
             )
         }
     return folderRows + taskRows
-}
-
-private fun aggregateFor(
-    id: String,
-    folders: List<FolderEntity>,
-    tasks: List<TaskEntity>,
-): Pair<TaskStatus, Int> {
-    val ids = mutableSetOf(id)
-    var changed = true
-    while (changed) {
-        changed = false
-        folders
-            .filter { it.deletedAt == null && it.archivedAt == null && it.parentFolderId in ids }
-            .forEach { if (ids.add(it.id)) changed = true }
-    }
-    val descendants =
-        tasks.filter { it.deletedAt == null && it.archivedAt == null && it.parentFolderId in ids }
-    val todo = descendants.count { it.status == TaskStatus.TODO }
-    val done = descendants.count { it.status == TaskStatus.DONE }
-    val status =
-        when {
-            descendants.isEmpty() || (todo == descendants.size) -> TaskStatus.TODO
-            done == descendants.size -> TaskStatus.DONE
-            else -> TaskStatus.IN_PROGRESS
-        }
-    return status to descendants.size
 }
 
 private fun statusOrder(status: TaskStatus): Int =

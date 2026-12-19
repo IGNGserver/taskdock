@@ -110,6 +110,7 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
         .addInterceptor { chain ->
             val builder = chain.request().newBuilder()
                 .header("X-Client-Platform", "android")
+                .header("X-TaskDock-Folder-Model", "stateless-v1")
             chain.proceed(builder.build())
         }
         .build()
@@ -121,6 +122,7 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
                 .header("Accept", "application/json")
                 .header("X-Client-Id", authManager.clientId)
                 .header("X-Client-Platform", "android")
+                .header("X-TaskDock-Folder-Model", "stateless-v1")
             val binding = original.tag(SessionRequest::class.java)
             if (binding != null && binding.key != authManager.sessionKey) throw IOException("请求账户或中枢已变化")
             val publicRoute = original.url.encodedPath in setOf("/api/v1/bootstrap/status", "/api/v1/auth/login")

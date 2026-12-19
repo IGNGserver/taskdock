@@ -495,14 +495,16 @@ describe('SqlTreeStore batch push', () => {
     expect(savepoints).toContain('release:mutation_0');
     expect(savepoints).toContain('create:mutation_1');
     expect(savepoints).toContain('rollback:mutation_1');
-    expect(
-      batchSql.some(
-        (sql) =>
-          sql.includes('INSERT INTO folders') &&
-          sql.includes('ON CONFLICT (id) DO UPDATE') &&
-          sql.includes('WHERE folders.owner_id = EXCLUDED.owner_id'),
-      ),
-    ).toBe(true);
+    const folderInsertSql = batchSql.find(
+      (sql) =>
+        sql.includes('INSERT INTO folders') &&
+        sql.includes('ON CONFLICT (id) DO UPDATE') &&
+        sql.includes('WHERE folders.owner_id = EXCLUDED.owner_id'),
+    );
+    expect(folderInsertSql).toBeDefined();
+    // Legacy life-cycle columns stay in the physical schema with defaults;
+    // new folder writes omit them so existing rows retain legacy values.
+    expect(folderInsertSql).not.toMatch(/\b(status|completed_at)\b/);
   });
 
   it('aborts the whole batch for transient persistence failures instead of rejecting the mutation', async () => {

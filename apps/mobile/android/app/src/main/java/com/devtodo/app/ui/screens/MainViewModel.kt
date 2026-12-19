@@ -632,42 +632,6 @@ class MainViewModel(
         }
     }
 
-    fun updateFolderStatusV2(folder: FolderEntity, nextStatus: TaskStatus) {
-        viewModelScope.launch {
-            try {
-                db.withOwnerTransaction { ownerId ->
-                    require(folder.ownerId == ownerId) { "文件夹不属于当前账户" }
-                    val current = db.folderDao().getById(folder.id, ownerId) ?: error("文件夹已不存在")
-                    require(current.deletedAt == null && current.archivedAt == null) { "文件夹已不可用" }
-                    if (current.status == nextStatus) {
-                        return@withOwnerTransaction
-                    }
-                    val now = nowIso()
-                    db.folderDao().upsert(
-                        current.copy(
-                            status = nextStatus,
-                            completedAt = if (nextStatus == TaskStatus.DONE) (current.completedAt ?: now) else null,
-                            version = current.version + 1,
-                            updatedAt = now,
-                            pendingSync = true,
-                        ),
-                    )
-                    syncEngine.recordLocalMutation(
-                        command = "folder.update",
-                        entityId = current.id,
-                        baseVersion = current.version,
-                        payload = mapOf("status" to nextStatus.name),
-                        ownerId = ownerId,
-                    )
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _messages.tryEmit(error.userMessage("更新文件夹状态失败"))
-            }
-        }
-    }
-
     fun createTreeTaskV2(parentFolderId: String?, title: String, onComplete: (String?) -> Unit = {}) {
         captureTaskV2(parentFolderId, title, null, onComplete)
     }
@@ -801,7 +765,7 @@ class MainViewModel(
         kind: String,
         id: String,
         parentFolderId: String?,
-        expectedStatus: TaskStatus,
+        expectedStatus: TaskStatus?,
         beforeId: String? = null,
         afterId: String? = null,
         baseVersion: Long
@@ -811,6 +775,7 @@ class MainViewModel(
                 db.withTransaction {
                     val ownerId = authManager.ownerId ?: error("登录状态已失效，请重新登录")
                     require(kind == "FOLDER" || kind == "TASK") { "无效的树节点类型" }
+                    if (kind == "TASK") requireNotNull(expectedStatus) { "任务状态不能为空" }
                     val folders = db.folderDao().getAll(ownerId)
                     val tasks = db.taskDao().getAllTreeTasks(ownerId)
                     val currentFolder = folders.find { kind == "FOLDER" && it.id == id }
@@ -818,22 +783,22 @@ class MainViewModel(
                     require(currentFolder != null || currentTask != null) { "树节点不存在" }
                     val currentVersion = currentFolder?.version ?: currentTask!!.version
                     require(currentVersion == baseVersion) { "树节点已变化，请刷新后重试" }
-                    val targetFolders = folders.filter {
-                        it.id != id && it.parentFolderId == parentFolderId && it.deletedAt == null &&
-                            it.archivedAt == null && it.status == expectedStatus
-                    }
-                    val targetTasks = tasks.filter {
-                        it.id != id && it.parentFolderId == parentFolderId && it.deletedAt == null &&
-                            it.archivedAt == null && it.status == expectedStatus
-                    }
-                    val kindById = (targetFolders.map { it.id to "FOLDER" } + targetTasks.map { it.id to "TASK" }).toMap()
-                    val ordered = (targetFolders.map { RankSibling(it.id, it.rank) } + targetTasks.map { RankSibling(it.id, it.rank) })
+                    val targetFolders =
+                        if (kind == "FOLDER") folders.filter {
+                            it.id != id && it.parentFolderId == parentFolderId &&
+                                it.deletedAt == null && it.archivedAt == null
+                        } else emptyList()
+                    val targetTasks =
+                        if (kind == "TASK") tasks.filter {
+                            it.id != id && it.parentFolderId == parentFolderId &&
+                                it.deletedAt == null && it.archivedAt == null &&
+                                it.status == expectedStatus
+                        } else emptyList()
+                    val ordered = (targetFolders.map { RankSibling(it.id, it.rank) } +
+                        targetTasks.map { RankSibling(it.id, it.rank) })
                         .sortedWith { left, right ->
                             val rankOrder = left.rank.toBigInteger().compareTo(right.rank.toBigInteger())
-                            if (rankOrder != 0) rankOrder
-                            else if (kindById[left.id] != kindById[right.id]) {
-                                if (kindById[left.id] == "FOLDER") -1 else 1
-                            } else left.id.compareTo(right.id)
+                            if (rankOrder != 0) rankOrder else left.id.compareTo(right.id)
                         }
                     val currentRank = currentFolder?.rank ?: currentTask!!.rank
                     val plan = planSiblingRankMove(ordered + RankSibling(id, currentRank), id, beforeId, afterId)
@@ -852,17 +817,18 @@ class MainViewModel(
                     }
                     changedFolders.forEach { db.folderDao().upsert(it) }
                     changedTasks.forEach { db.taskDao().upsertTask(it) }
+                    val payload = mutableMapOf<String, Any?>(
+                        "item" to mapOf("kind" to kind, "id" to id),
+                        "parentFolderId" to parentFolderId,
+                        "before" to beforeId?.let { mapOf("kind" to kind, "id" to it) },
+                        "after" to afterId?.let { mapOf("kind" to kind, "id" to it) },
+                    )
+                    if (kind == "TASK") payload["expectedStatus"] = expectedStatus!!.name
                     syncEngine.recordLocalMutation(
                         command = "tree.move",
                         entityId = id,
                         baseVersion = currentVersion,
-                        payload = mapOf(
-                            "item" to mapOf("kind" to kind, "id" to id),
-                            "parentFolderId" to parentFolderId,
-                            "before" to beforeId?.let { mapOf("kind" to if (folders.any { folder -> folder.id == it }) "FOLDER" else "TASK", "id" to it) },
-                            "after" to afterId?.let { mapOf("kind" to if (folders.any { folder -> folder.id == it }) "FOLDER" else "TASK", "id" to it) },
-                            "expectedStatus" to expectedStatus.name,
-                        ),
+                        payload = payload,
                         ownerId = ownerId,
                         additionalEntityKeys = (changedFolders.map { "folder" to it.id } + changedTasks.map { "task" to it.id }).toSet(),
                     )

@@ -291,7 +291,7 @@ export class BootstrapSnapshots {
         ownerId,
       ]);
       const folders = await sql.v2Query(
-        `SELECT *, rank::text AS rank FROM folders WHERE owner_id = $1 AND deleted_at IS NULL AND ${parent} ORDER BY folders.rank, id LIMIT 101`,
+        `SELECT id, owner_id, parent_folder_id, title, rank::text AS rank, version, created_at, updated_at, deleted_at FROM folders WHERE owner_id = $1 AND deleted_at IS NULL AND ${parent} ORDER BY folders.rank, id LIMIT 101`,
         parentValues,
       );
       const points = await sql.v2Query(

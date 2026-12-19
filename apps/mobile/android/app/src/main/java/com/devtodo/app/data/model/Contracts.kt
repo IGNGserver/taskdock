@@ -76,13 +76,7 @@ data class TaskDto(
 )
 
 @Serializable
-enum class FolderStatus {
-    TODO, IN_PROGRESS, DONE
-}
-
-@Serializable
 data class FolderAggregateDto(
-    val status: FolderStatus,
     val todoCount: Int,
     val inProgressCount: Int,
     val doneCount: Int,
@@ -95,8 +89,6 @@ data class FolderDto(
     val ownerId: String? = null,
     val parentFolderId: String? = null,
     val title: String,
-    val status: FolderStatus = FolderStatus.TODO,
-    val completedAt: String? = null,
     val rank: String,
     val version: Long = 1,
     val archivedAt: String? = null,

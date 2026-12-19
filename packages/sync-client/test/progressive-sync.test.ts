@@ -265,4 +265,80 @@ describe('v2 progressive sync', () => {
     expect(batches[0]).toBeLessThan(256_000);
     expect(await db.outbox.count()).toBe(3);
   });
+
+  it('pushes a legacy status-only folder.update with the same batch and clears both applied rows', async () => {
+    const db = database();
+    const tx = transport();
+    await db.syncMeta.put({ key: 'v2:cursor', value: '1' });
+    const folderId = uuidv7();
+    const taskId = uuidv7();
+    const statusMutationId = uuidv7();
+    const taskMutationId = uuidv7();
+    const clientId = uuidv7();
+    await db.folders.put({
+      id: folderId,
+      parentFolderId: null,
+      title: '旧队列目录',
+      rank: '1024',
+      version: 1,
+      createdAt: '2026-10-20T00:00:00.000Z',
+      updatedAt: '2026-10-20T00:00:00.000Z',
+    });
+    await db.outbox.bulkAdd([
+      {
+        mutationId: statusMutationId,
+        clientId,
+        command: 'folder.update',
+        entityId: folderId,
+        baseVersion: 1,
+        occurredAt: '2026-10-20T00:00:00.000Z',
+        payload: { status: 'DONE' },
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+      {
+        mutationId: taskMutationId,
+        clientId,
+        command: 'task.create',
+        entityId: taskId,
+        baseVersion: null,
+        occurredAt: '2026-10-20T00:00:00.000Z',
+        payload: { parentFolderId: null, title: '同批合法任务' },
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+    ]);
+    tx.push = vi.fn(async (request) => ({
+      results: request.mutations.map((mutation) => ({
+        mutationId: mutation.mutationId,
+        status: 'applied' as const,
+      })),
+    }));
+    await new V2SyncEngine(db, clientId, tx).sync();
+    expect(tx.push).toHaveBeenCalledTimes(1);
+    expect(tx.push).toHaveBeenCalledWith({
+      protocolVersion: 2,
+      clientId,
+      mutations: [
+        expect.objectContaining({
+          command: 'folder.update',
+          payload: { status: 'DONE' },
+        }),
+        expect.objectContaining({
+          command: 'task.create',
+          payload: { parentFolderId: null, title: '同批合法任务' },
+        }),
+      ],
+    });
+    expect(await db.outbox.count()).toBe(0);
+    expect(await db.folders.get(folderId)).toEqual({
+      id: folderId,
+      parentFolderId: null,
+      title: '旧队列目录',
+      rank: '1024',
+      version: 1,
+      createdAt: '2026-10-20T00:00:00.000Z',
+      updatedAt: '2026-10-20T00:00:00.000Z',
+    });
+  });
 });

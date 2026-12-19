@@ -27,7 +27,10 @@ import {
   addWorkflowTaskSchema,
   moveWorkflowMembershipSchema,
   uuidSchema,
+  type DirectoryPage,
   type ErrorCode,
+  type FolderAggregateDto,
+  type TreeItemDto,
 } from '@devtodo/contracts';
 import { openDatabase, readDatabaseSettings } from '@devtodo/database';
 import { DomainError } from '@devtodo/domain';
@@ -1109,6 +1112,43 @@ export async function buildServer(
   return { app, store, config };
 }
 
+/** Released clients still decode a required `FolderAggregateDto.status`
+ * (Android) or group folders by the folder status field (Web). Keep that
+ * read-only derived projection only for legacy requests that do not announce
+ * the stateless folder model; canonical API responses never include folder
+ * lifecycle fields. New Android/Web send the header, while direct API clients
+ * and tests receive the canonical shape. */
+function legacyAndroidFolderStatus(request: FastifyRequest): boolean {
+  const platformHeader = request.headers['x-client-platform'];
+  const modelHeader = request.headers['x-taskdock-folder-model'];
+  const platform = Array.isArray(platformHeader) ? platformHeader[0] : platformHeader;
+  const model = Array.isArray(modelHeader) ? modelHeader[0] : modelHeader;
+  if (model === 'stateless-v1') return false;
+  if (platform?.toLowerCase() === 'android') return true;
+  // Old browser builds fetch with browser metadata and without the new model
+  // header; direct API clients do not send sec-fetch-mode.
+  return typeof request.headers['sec-fetch-mode'] === 'string';
+}
+function legacyFolderStatus(aggregate: FolderAggregateDto): 'TODO' | 'IN_PROGRESS' | 'DONE' {
+  if (aggregate.totalCount === 0 || aggregate.todoCount === aggregate.totalCount) return 'TODO';
+  if (aggregate.doneCount === aggregate.totalCount) return 'DONE';
+  return 'IN_PROGRESS';
+}
+function withLegacyAndroidFolderStatus(page: DirectoryPage): DirectoryPage {
+  return {
+    ...page,
+    items: page.items.map((item): TreeItemDto => {
+      if (item.kind !== 'FOLDER') return item;
+      const status = legacyFolderStatus(item.aggregate);
+      return {
+        ...item,
+        folder: { ...item.folder, status, completedAt: null },
+        aggregate: { ...item.aggregate, status },
+      } as unknown as TreeItemDto;
+    }),
+  };
+}
+
 function registerV2Routes(
   app: FastifyInstance,
   auth: AuthService,
@@ -1184,7 +1224,7 @@ function registerV2Routes(
           })
           .refine((value) => !value.cursor || value.limit !== undefined, '分页游标必须指定 limit')
           .parse(request.query);
-        return directories.children(
+        const page = await directories.children(
           request.auth!.ownerId,
           query.parentFolderId === undefined || query.parentFolderId === 'root'
             ? null
@@ -1192,6 +1232,7 @@ function registerV2Routes(
           query.limit,
           query.cursor,
         );
+        return legacyAndroidFolderStatus(request) ? withLegacyAndroidFolderStatus(page) : page;
       });
       api.get('/folders/:id', async (request) =>
         tree.getFolder(request.auth!.ownerId, paramId(request)),
@@ -1217,12 +1258,23 @@ function registerV2Routes(
           {
             parentFolderId: body.parentFolderId,
             title: body.title,
-            ...(body.status !== undefined ? { status: body.status } : {}),
           },
         );
         return reply.code(201).send(result);
       });
       api.patch('/folders/:id', async (request) => {
+        const legacyStatus =
+          typeof request.body === 'object' &&
+          request.body !== null &&
+          !Array.isArray(request.body) &&
+          'status' in request.body;
+        const rawStatus =
+          legacyStatus &&
+          typeof request.body === 'object' &&
+          request.body !== null &&
+          !Array.isArray(request.body)
+            ? (request.body as Record<string, unknown>)['status']
+            : undefined;
         const body = updateFolderSchema.parse(request.body);
         const meta = mutationMeta(request);
         return runV2Mutation(
@@ -1232,10 +1284,11 @@ function registerV2Routes(
           'folder.update',
           paramId(request),
           body.baseVersion,
-          {
-            ...(body.title !== undefined ? { title: body.title } : {}),
-            ...(body.status !== undefined ? { status: body.status } : {}),
-          },
+          body.title !== undefined
+            ? { title: body.title }
+            : legacyStatus
+              ? { status: rawStatus }
+              : {},
         );
       });
       api.post('/tree/items/move', async (request) => {

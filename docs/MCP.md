@@ -45,7 +45,7 @@ TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找
 | `update_task_note`  | `tasks:write` | 覆盖任务的 Markdown 笔记（需要 `note.version`）                   |
 | `add_task_step`     | `tasks:write` | 给任务加执行步骤                                                  |
 | `update_task_step`  | `tasks:write` | 改步骤标题、Markdown 或状态                                       |
-| `create_folder`     | `tasks:write` | 新建文件夹（可指定父文件夹和显式状态）                            |
+| `create_folder`     | `tasks:write` | 新建文件夹（只指定父文件夹与标题；文件夹没有状态/生命周期）       |
 | `move_task`         | `tasks:write` | 把任务移到另一个文件夹或根目录                                    |
 | `create_time_point` | `tasks:write` | 新建日期或命名事件时间点                                          |
 | `schedule_task`     | `tasks:write` | 把任务安排到日期（自动创建/复用日期点）或已有时间点               |
@@ -55,7 +55,7 @@ TaskDock 提供一套通用任务管理 MCP：用户用自然语言让 AI 查找
 
 - **没有永久删除、整树删除、批量删除/批量顺延工具**。`unschedule_task` 只移除一条安排，可重新 `schedule_task`；任务/笔记/步骤/文件夹不提供删除工具。
 - **字段按 TaskDock v2 现有模型处理**：
-  - “项目”对应文件夹树（`folderId` / `create_folder` / `move_task`）；
+  - “项目”对应文件夹树（`folderId` / `create_folder` / `move_task`）；文件夹只组织项目与任务，没有状态、生命周期或状态操作，`create_folder` 不接受也不要求 `status`（严格 schema 会明确拒绝）；
   - “优先级”在 v2 不存在，不提供也不接受 `priority` 等字段；所有输入 schema 都是 strict，AI 传入未知字段会得到校验错误，不会静默忽略；
   - “截止提醒”只能是日期/事件安排（Placement）加上任务状态，TaskDock 没有提醒/通知调度器，因此不提供 `dueDate`/`reminder` 字段；
   - “重复任务”在 v2 不存在，不提供 `recurrence` 字段；需要多个日期时由调用方多次 `schedule_task`；
@@ -103,6 +103,7 @@ CORS：远程 MCP 客户端通常由服务端发起请求，不需要浏览器 C
 - MySQL：`packages/database/migrations/mysql/0014_mcp_oauth.sql`，同名表，`JSON` 替代 `jsonb`、`DATETIME(6)` 替代 `TIMESTAMPTZ`、UUID 用 `CHAR(36)`，外键与索引与 PostgreSQL 对齐。注意 MySQL 的合并基线仍是 `0013_baseline.sql`，新迁移以编号 `0014` 单独追加，已有 MySQL 实例可增量执行；新空库会依次执行 0013 基线与 0014。
 - 迁移测试的基线识别改为按 `baseline` 文件名定位，避免新增后续版本时误把第一个文件名当基线；PostgreSQL/MySQL 表集合与后续版本集合仍做一致性检查。
 - `0015_mcp_access_tokens.sql`（PostgreSQL/MySQL 同名文件）：只新增 `mcp_access_tokens` 表及索引，包含 `owner_id` 外键、`name`、`scopes`、唯一 `token_hash`、`expires_at`、`last_used_at`、`revoked_at` 与创建/更新时间；不修改 0014 的 OAuth 表或任务/笔记/时间点/安排等存量表，不需要回填数据。MySQL 继续以 `0013_baseline.sql` 为基线按 0014、0015 增量执行；已有实例升级时先备份数据库并执行迁移（应用启动的 migrate 流程会应用），再启动包含本功能的应用镜像。
+- 文件夹状态移除不新增数据库迁移，也不删除 PostgreSQL/MySQL 既有 folders `status`/`completed_at` 列；旧列保留为兼容遗留数据，新代码不读取、不写入、不按其排序或公开。新 MCP 工具层不再暴露或要求文件夹状态，旧调用若仍传 `status` 会被严格参数 schema 明确拒绝。
 
 ## 私有 MCPHub：一次配置、多 harness 复用
 
