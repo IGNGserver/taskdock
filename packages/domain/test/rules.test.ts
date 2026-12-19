@@ -14,7 +14,6 @@ import {
   renderSafeMarkdown,
   sortTreeItems,
   stepTransition,
-  transitionFolder,
   transitionTask,
   validateLocalDate,
 } from '../src/index.js';
@@ -24,15 +23,6 @@ describe('task rules', () => {
     const now = new Date('2026-09-04T10:00:00.000Z');
     expect(transitionTask('TODO', 'DONE', now)).toEqual({ status: 'DONE', completedAt: now });
     expect(transitionTask('DONE', 'TODO', now)).toEqual({ status: 'TODO', completedAt: null });
-    expect(transitionFolder('TODO', 'IN_PROGRESS', now)).toEqual({
-      status: 'IN_PROGRESS',
-      completedAt: null,
-    });
-    expect(transitionFolder('IN_PROGRESS', 'DONE', now)).toEqual({
-      status: 'DONE',
-      completedAt: now,
-    });
-    expect(transitionFolder('DONE', 'TODO', now)).toEqual({ status: 'TODO', completedAt: null });
   });
 
   it('keeps event state independent from task state', () => {
@@ -122,10 +112,10 @@ describe('task rules', () => {
     expect(html).toContain('rel="noreferrer noopener"');
   });
 
-  it('keeps explicit folder status while counting active descendant tasks', () => {
+  it('counts active descendant tasks without any folder status', () => {
     const folders = [
       { id: 'root', parentFolderId: null },
-      { id: 'child', parentFolderId: 'root', status: 'IN_PROGRESS' as const },
+      { id: 'child', parentFolderId: 'root' },
     ];
     expect(
       deriveFolderAggregate('root', folders, [
@@ -134,7 +124,6 @@ describe('task rules', () => {
         { id: 'c', parentFolderId: 'child', status: 'DONE', deletedAt: 'now' },
       ]),
     ).toEqual({
-      status: 'TODO',
       todoCount: 1,
       inProgressCount: 0,
       doneCount: 1,
@@ -146,7 +135,6 @@ describe('task rules', () => {
         { id: 'b', parentFolderId: 'child', status: 'DONE' },
       ]),
     ).toEqual({
-      status: 'IN_PROGRESS',
       todoCount: 1,
       inProgressCount: 0,
       doneCount: 1,
@@ -192,7 +180,6 @@ describe('task rules', () => {
         updatedAt: '',
       },
       aggregate: {
-        status: 'TODO' as const,
         todoCount: 0,
         inProgressCount: 0,
         doneCount: 0,
@@ -214,18 +201,27 @@ describe('task rules', () => {
         updatedAt: '',
       },
     };
-    expect(sortTreeItems([folder, task]).map((item) => item.kind)).toEqual(['TASK', 'FOLDER']);
-
-    // P1-4: When status and rank are equal, Folder must sort first (Folder-first tie-breaker)
+    // Folders always lead by rank/none of task status groups; tasks follow in
+    // IN_PROGRESS → TODO → DONE order regardless of rank.
+    expect(sortTreeItems([task, folder]).map((item) => item.kind)).toEqual(['FOLDER', 'TASK']);
     const sameRankFolder = { ...folder, folder: { ...folder.folder, rank: '1024' } };
     expect(sortTreeItems([task, sameRankFolder]).map((item) => item.kind)).toEqual([
       'FOLDER',
       'TASK',
     ]);
-    expect(sortTreeItems([sameRankFolder, task]).map((item) => item.kind)).toEqual([
-      'FOLDER',
-      'TASK',
-    ]);
+    const doneTask = {
+      ...task,
+      task: { ...task.task, id: 'done', status: 'DONE' as const, rank: '1' },
+    };
+    const progressTask = {
+      ...task,
+      task: { ...task.task, id: 'progress', status: 'IN_PROGRESS' as const, rank: '9' },
+    };
+    expect(
+      sortTreeItems([doneTask, task, progressTask, sameRankFolder]).map((item) =>
+        item.kind === 'FOLDER' ? item.folder.id : item.task.id,
+      ),
+    ).toEqual(['folder', 'progress', 'task', 'done']);
   });
 
   it('keeps step state independent and builds an ID-based folder path', () => {

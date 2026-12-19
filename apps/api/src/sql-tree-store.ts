@@ -1,7 +1,7 @@
 import type { V2Mutation } from '@devtodo/contracts';
 import { DomainError } from '@devtodo/domain';
 import type { CacheStore } from './cache.js';
-import { OWNER_SNAPSHOT_QUERY } from './sql-statements.js';
+import { OWNER_REVISION, OWNER_SNAPSHOT_QUERY, V2_FLOOR } from './sql-statements.js';
 import type { SqlStore } from './sql-store.js';
 import { v2SqlDto } from './v2-sql-dto.js';
 import {
@@ -45,7 +45,7 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
     const current = await this.sql.v2Query(
       `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND disabled_at IS NULL) AS owner_ok,
               (SELECT next_task_number FROM users WHERE id = $1 AND disabled_at IS NULL) AS next_task_number,
-              (SELECT COALESCE(MAX(seq), 0)::text FROM sync_changes WHERE owner_id = $1) AS \`cursor\``,
+              ${OWNER_REVISION}::text AS \`cursor\``,
       [ownerId],
     );
     const currentRow = current.rows[0];
@@ -127,7 +127,7 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
     const result = await this.sql.v2Query(
       `SELECT seq::text, protocol_version, entity_type, operation, snapshot
        FROM sync_changes
-       WHERE owner_id = $1 AND seq > $2
+       WHERE owner_id = $1 AND seq > $2 AND $2 >= ${V2_FLOOR}
        ORDER BY seq
        LIMIT 201`,
       [ownerId, previousCursor],
@@ -183,11 +183,7 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
     for (const [source, key] of collections) {
       const value = row[source];
       const mapped = Array.isArray(value)
-        ? value.map((item) => {
-            const dto = v2SqlDto(item as Record<string, unknown>);
-            if (key === 'folders' && !dto['status']) dto['status'] = 'TODO';
-            return dto;
-          })
+        ? value.map((item) => v2SqlDto(item as Record<string, unknown>))
         : [];
       // JSON_ARRAYAGG does not preserve the derived table's ORDER BY.
       if (this.dialect === 'mysql')
@@ -488,8 +484,6 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
             owner_id: ownerId,
             parent_folder_id: nullableValue(row.parentFolderId),
             title: row.title,
-            status: row.status ?? 'TODO',
-            completed_at: nullableValue(row.completedAt),
             rank: row.rank,
             version: row.version,
             created_at: row.createdAt,
@@ -730,8 +724,6 @@ const FOLDER_COLUMNS = [
   'owner_id',
   'parent_folder_id',
   'title',
-  'status',
-  'completed_at',
   'rank',
   'version',
   'created_at',

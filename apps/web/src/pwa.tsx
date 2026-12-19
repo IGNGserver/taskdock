@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 import { readUpgradePending } from '@devtodo/sync-client';
+import { useNavigate } from 'react-router-dom';
 import { Download } from 'lucide-react';
 import { isNativeClient } from './api.js';
 import { useAuth } from './auth.js';
@@ -39,7 +40,9 @@ export function PwaInstallButton() {
 }
 
 export function PwaLifecycleNotice() {
-  const { db, connection } = useAuth();
+  const { db, connection, engine } = useAuth();
+  const navigate = useNavigate();
+  const [needsAction, setNeedsAction] = useState(false);
   const [open, setOpen] = useState(false);
   const [prompt, setPrompt] = useState<InstallPrompt | null>(null);
   const [installed, setInstalled] = useState(detectStandalone);
@@ -166,19 +169,35 @@ export function PwaLifecycleNotice() {
   };
   const update = async () => {
     setBusy(true);
+    setNeedsAction(false);
     try {
-      // Leave the user's durable offline mutations and upgrade queue in place;
-      // wait for synchronization before changing the code that consumes them.
+      const failure = engine?.getProgress().failure as
+        { code?: string; details?: { upgradeRequired?: boolean } } | undefined;
+      const upgradeRequired =
+        failure?.code === 'CLIENT_UPGRADE_REQUIRED' ||
+        (failure?.code === 'WORKSPACE_BLOCKED' && failure.details?.upgradeRequired === true);
+      // Waiting for an upload cannot work if this version cannot upload. An
+      // explicit update keeps the same IndexedDB and never clears the queue.
       if (
         db &&
-        (connection === 'syncing' ||
-          (await db.outbox.count()) > 0 ||
-          (await readUpgradePending(db)).length > 0)
+        ((await db.outbox.where('nextAttemptAt').equals(Number.MAX_SAFE_INTEGER).count()) ||
+          (await readUpgradePending(db)).length)
       ) {
+        setNeedsAction(true);
+        setFeedback('有暂停的操作。请在设置中核对冲突或失败原因，可先导出待处理项。');
+        return;
+      }
+      const queued = db ? await db.outbox.count() : 0;
+      if (db && (connection === 'syncing' || (queued > 0 && !upgradeRequired))) {
         setFeedback('还有正在同步或待同步的改动。请联网完成同步后再更新，本地任务会继续保留。');
         return;
       }
-      if (!window.confirm('更新会重新打开页面。请确认当前输入和设置已经保存，再继续更新。')) return;
+      const confirmation = queued
+        ? '中枢要求升级后才能上传。更新将保留本机的 ' +
+          queued +
+          ' 项待上传操作并重新打开页面。请先保存当前输入，不要清除网站数据。继续更新？'
+        : '更新会重新打开页面。请确认当前输入和设置已经保存，再继续更新。';
+      if (!window.confirm(confirmation)) return;
       const waiting = registration.current?.waiting;
       if (
         !waiting &&
@@ -256,6 +275,16 @@ export function PwaLifecycleNotice() {
         }
       >
         <div className="pwa-help">
+          {needsAction && (
+            <Button
+              onClick={() => {
+                setOpen(false);
+                navigate('/settings#sync');
+              }}
+            >
+              查看待处理项
+            </Button>
+          )}
           {installed ? (
             <p>当前已在独立应用窗口中打开 TaskDock。</p>
           ) : (

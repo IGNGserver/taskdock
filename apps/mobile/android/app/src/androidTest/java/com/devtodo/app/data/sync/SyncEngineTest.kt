@@ -51,6 +51,7 @@ class SyncEngineTest {
     }
     @After fun cleanup() { engine.stop(); db.close(); server.shutdown() }
     private fun response(body: String, status: Int = 200) = MockResponse().setResponseCode(status).setHeader("Content-Type", "application/json").setBody(body)
+    private fun capabilities() = response("""{"protocolVersion":2,"pagedSnapshot":true}""")
     private fun task(id: String, pending: Boolean = false) = TaskEntity(id, owner, null, null, id,
         TaskStatus.TODO, TaskCategory.MISC, TaskPriority.NONE, "1024", 1, null, now, now, pendingSync = pending)
     private fun snapshot(id: String = "hub-task") = """{"folders":[],"tasks":[{"id":"$id","referenceId":"TEST-1","title":"$id","status":"TODO","rank":"1024","version":1}],"notes":[],"taskSteps":[],"timePoints":[],"placements":[],"workflows":[],"workflowStages":[],"workflowTaskMemberships":[],"settings":{"ownerId":"$owner","timezone":"Asia/Shanghai"},"cursor":"7"}"""
@@ -58,11 +59,42 @@ class SyncEngineTest {
 
     private fun directory(id: String, cursor: String? = null) = """{"parentFolderId":null,"items":[{"kind":"TASK","task":{"id":"$id","referenceId":"TEST-1","title":"$id","rank":"1024","version":1}}],"nextCursor":${cursor?.let { JsonPrimitive(it).toString() } ?: "null"}}"""
 
+    @Test fun obsoleteGuardAndReplayedReceiptCannotReviveDeletedFolderOrBlockTaskStatus() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity(SyncEngine.v2SyncCursorKey(owner), "1"))
+        db.withTransaction {
+            db.folderDao().upsert(FolderEntity("old", owner, null, "old", "1024", 3, null,
+                createdAt = now, updatedAt = now, pendingSync = true))
+            for (version in 1L..2L) {
+                engine.recordLocalMutation("folder.update", "old", version, mapOf("status" to "DONE"))
+                val item = db.outboxDao().getPendingItems(owner).last()
+                db.syncJournalDao().guard(listOf(SyncGuardEntity(item.mutationId, "folder", "old")))
+            }
+            db.taskDao().upsertTask(task("active", true).copy(status = TaskStatus.DONE, version = 2))
+            engine.recordLocalMutation("task.update", "active", 1, mapOf("status" to "DONE"))
+        }
+        val ids = db.outboxDao().getPendingItems(owner).map { it.mutationId }
+        server.enqueue(capabilities())
+        server.enqueue(response("""{"nextCursor":"2","changes":[{"seq":"2","entityType":"folder","entityId":"old","entityVersion":2,"operation":"delete"}],"hasMore":false}"""))
+        val rows = ids.mapIndexed { index, id ->
+            val result = if (index < 2) """{"id":"old","title":"old","rank":"1024","version":1}"""
+                else """{"id":"active","title":"active","referenceId":"TASK-1","rank":"1024","version":2,"status":"DONE"}"""
+            """{"mutationId":"$id","status":"applied","replayed":true,"result":$result}"""
+        }
+        server.enqueue(response("""{"protocolVersion":2,"results":[${rows.joinToString(",")}]}"""))
+        server.enqueue(response("""{"nextCursor":"3","changes":[],"hasMore":false}"""))
+        assertEquals(SyncOutcome.Success, engine.triggerSync())
+        assertEquals(0, db.outboxDao().countPending(owner))
+        assertNotNull(db.folderDao().getById("old", owner)?.deletedAt)
+        assertEquals(TaskStatus.DONE, db.taskDao().getTaskById("active", owner)?.status)
+        assertTrue(db.syncJournalDao().guards().isEmpty())
+    }
+
     @Test fun directoryPagingUsesAnOpaqueCursorAndNeverAdvancesGlobalSync() = runBlocking {
-        val cursor = "d1.%7B%22cursor%22%3A%22opaque%22%7D"
+        val cursor = "d2.%7B%22cursor%22%3A%22opaque%22%7D"
         db.taskDao().upsertTask(task("unloaded-cache"))
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/api/v2/sync/capabilities") return capabilities()
                 assertEquals("/api/v2/tree/children", request.requestUrl!!.encodedPath)
                 assertEquals("100", request.requestUrl!!.queryParameter("limit"))
                 return if (request.requestUrl!!.queryParameter("cursor") == null) response(directory("first", cursor))
@@ -87,9 +119,10 @@ class SyncEngineTest {
         var firstPages = 0
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =
-                if (request.requestUrl!!.queryParameter("cursor") != null)
+                if (request.path == "/api/v2/sync/capabilities") capabilities()
+                else if (request.requestUrl!!.queryParameter("cursor") != null)
                     response("""{"code":"SYNC_CURSOR_EXPIRED","message":"directory revision changed"}""", 410)
-                else response(directory(if (++firstPages == 1) "old-page" else "new-page", if (firstPages == 1) "expired" else null))
+                else response(directory(if (++firstPages == 1) "old-page" else "new-page", if (firstPages == 1) "d1.expired" else null))
         }
         assertEquals(SyncOutcome.Success, engine.loadDirectoryPage(null))
         assertEquals(SyncOutcome.Success, engine.loadDirectoryPage(null, append = true))
@@ -103,6 +136,7 @@ class SyncEngineTest {
             db.taskDao().upsertTask(task("first", true).copy(title = "local draft"))
             engine.recordLocalMutation("task.update", "first", 1, mapOf("title" to "local draft"))
         }
+        server.enqueue(capabilities())
         server.enqueue(response(directory("first", "next")))
         assertEquals(SyncOutcome.Success, engine.loadDirectoryPage(null))
         server.enqueue(response("{}", 503))
@@ -119,7 +153,7 @@ class SyncEngineTest {
         val release = java.util.concurrent.CountDownLatch(1)
         var requests = 0
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = if (++requests == 1) {
+            override fun dispatch(request: RecordedRequest): MockResponse = if (request.path == "/api/v2/sync/capabilities") capabilities() else if (++requests == 1) {
                 entered.complete(Unit)
                 release.await(5, java.util.concurrent.TimeUnit.SECONDS)
                 response(directory("already-deleted"))
@@ -141,6 +175,7 @@ class SyncEngineTest {
         val publish = java.util.concurrent.atomic.AtomicBoolean(false)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path?.startsWith("/api/v2/tree/children") == true -> if (publish.get()) response(directory("worker-received"))
                     else response("""{"parentFolderId":null,"items":[],"nextCursor":null}""")
                 request.path?.startsWith("/api/v2/sync/pull") == true -> if (publish.get() && request.requestUrl!!.queryParameter("cursor") == "1")
@@ -170,6 +205,7 @@ class SyncEngineTest {
         val published = java.util.concurrent.atomic.AtomicBoolean(false)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path?.startsWith("/api/v2/tree/children") == true -> if (pages.incrementAndGet() == 1) {
                     entered.complete(Unit)
                     release.await(5, java.util.concurrent.TimeUnit.SECONDS)
@@ -224,6 +260,7 @@ class SyncEngineTest {
         val publish = java.util.concurrent.atomic.AtomicBoolean(false)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path == "/api/v2/ws" -> {
                     val number = sockets.incrementAndGet()
                     MockResponse().withWebSocketUpgrade(object : okhttp3.WebSocketListener() {
@@ -255,6 +292,7 @@ class SyncEngineTest {
         var pulls = 0
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path?.startsWith("/api/v2/sync/pull") == true -> {
                     pulls++
                     response("""{"nextCursor":"7","changes":[],"hasMore":false}""")
@@ -305,6 +343,7 @@ class SyncEngineTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
                 request.path == "/api/v2/sync/capabilities" -> response("{}", 404)
+                request.path == "/api/v2/sync/status" -> capabilities()
                 request.path == "/api/v2/sync/snapshot" -> if (++snapshots == 1) response("{}", 503) else response(snapshot())
                 request.path?.startsWith("/api/v2/sync/pull") == true -> response("""{"nextCursor":"7","changes":[],"hasMore":false}""")
                 else -> response("{}", 404)
@@ -369,7 +408,9 @@ class SyncEngineTest {
 
     @Test fun incompleteLegacySnapshotCannotEraseCachedData() = runBlocking {
         db.taskDao().upsertTask(task("last-good-cache"))
-        server.enqueue(response("{}", 404)); server.enqueue(response("""{"tasks":[],"cursor":"10"}"""))
+        server.enqueue(response("{}", 404))
+        server.enqueue(capabilities())
+        server.enqueue(response("""{"tasks":[],"cursor":"10"}"""))
         assertTrue(engine.triggerSync() is SyncOutcome.Failure)
         assertNotNull(db.taskDao().getTaskById("last-good-cache", owner))
         assertNull(db.syncMetaDao().get("v2:sync_cursor:$owner"))
@@ -396,6 +437,7 @@ class SyncEngineTest {
         }
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path == "/api/v2/sync/push" -> response("{\"results\":[]}")
                 request.path?.startsWith("/api/v2/sync/pull") == true -> response("""{"nextCursor":"7","changes":[],"hasMore":false}""")
                 else -> response("{}", 404)
@@ -404,6 +446,69 @@ class SyncEngineTest {
         assertTrue(engine.triggerSync() is SyncOutcome.Failure)
         assertEquals(1, db.outboxDao().getPendingItems(owner).size)
         assertTrue(db.taskDao().getTaskById("edited", owner)!!.pendingSync)
+    }
+
+    @Test fun legacyMissingMarkdownMustNotBecomeAnExplicitClear() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity("v2:sync_cursor:$owner", "1"))
+        db.outboxDao().insert(OutboxEntity(
+            mutationId = "old", clientId = auth.clientId, ownerId = owner, command = "note.update",
+            entityId = "existing", baseVersion = 2, occurredAt = now, payloadJson = "{}",
+        ))
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
+                request.path?.startsWith("/api/v2/sync/pull") == true ->
+                    response("""{"nextCursor":"1","changes":[],"hasMore":false}""")
+                else -> response("{}", 400)
+            }
+        }
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        val retained = db.outboxDao().getPendingItems(owner).single()
+        assertTrue(retained.lastError?.startsWith("TERMINAL:CLIENT_UPGRADE_REQUIRED") == true)
+        assertEquals("{}", retained.payloadJson)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun replayUsesTheOriginalClientIdentityEvenAfterDeviceMigration() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity(SyncEngine.v2SyncCursorKey(owner), "1"))
+        db.withTransaction {
+            db.taskDao().upsertTask(task("edited", true))
+            engine.recordLocalMutation("task.update", "edited", 1, mapOf("title" to "edited"))
+        }
+        val original = java.util.UUID.randomUUID().toString()
+        val item = db.outboxDao().getPendingItems(owner).single()
+        db.outboxDao().insert(item.copy(clientId = original))
+        val pull = """{"nextCursor":"1","changes":[],"hasMore":false}"""
+        server.enqueue(capabilities())
+        server.enqueue(response(pull))
+        server.enqueue(response("{}", 503))
+        server.enqueue(response(pull))
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        server.takeRequest()
+        server.takeRequest()
+        val push = server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!
+        val body = api.json.parseToJsonElement(push.body.readUtf8()).jsonObject
+        assertEquals(original, body.getValue("clientId").jsonPrimitive.content)
+        assertEquals(item.mutationId, db.outboxDao().getPendingItems(owner).single().mutationId)
+    }
+
+    @Test fun unrelatedAcknowledgementKeepsOutboxAndCannotOverwriteAnotherTask() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity(SyncEngine.v2SyncCursorKey(owner), "1"))
+        db.withTransaction {
+            db.taskDao().upsertTask(task("edited", true))
+            db.taskDao().upsertTask(task("other"))
+            engine.recordLocalMutation("task.update", "edited", 1, mapOf("title" to "edited"))
+        }
+        val id = db.outboxDao().getPendingItems(owner).single().mutationId
+        val pull = """{"nextCursor":"1","changes":[],"hasMore":false}"""
+        server.enqueue(capabilities())
+        server.enqueue(response(pull))
+        server.enqueue(response("""{"protocolVersion":2,"results":[{"mutationId":"$id","status":"applied","result":{"id":"other","referenceId":"task","title":"wrong","rank":"1024","version":2}}]}"""))
+        server.enqueue(response(pull))
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        assertTrue(db.taskDao().getTaskById("edited", owner)!!.pendingSync)
+        assertEquals("other", db.taskDao().getTaskById("other", owner)?.title)
+        assertEquals(1, db.outboxDao().countPending(owner))
     }
 
     @Test fun sameOwnerOnDifferentHubsHasSeparateCacheWhileVerifiedAliasesShare() {
@@ -423,6 +528,7 @@ class SyncEngineTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/api/v2/sync/capabilities" -> response("{}", 404)
+                "/api/v2/sync/status" -> capabilities()
                 "/api/v2/sync/snapshot" -> { received.complete(Unit); release.await(5, java.util.concurrent.TimeUnit.SECONDS); response(snapshot("stale-response")) }
                 else -> response("{}", 404)
             }
@@ -445,6 +551,7 @@ class SyncEngineTest {
         var pushes = 0
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path == "/api/v2/sync/push" -> if (++pushes == 1) response("{}", 503)
                     else response("""{"results":[{"mutationId":"${mutation.mutationId}","status":"applied","result":{"id":"edited","referenceId":"TEST-1","title":"confirmed edit","status":"TODO","rank":"1024","version":2}}]}""")
                 request.path?.contains("cursor=1&") == true -> response("""{"nextCursor":"7","changes":[${taskChange("edited")}],"hasMore":false}""")
@@ -467,13 +574,113 @@ class SyncEngineTest {
         db.syncMetaDao().set(SyncMetaEntity("v2:sync_cursor:$owner", "1"))
         db.taskDao().upsertTask(task("cached"))
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest) = MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+            override fun dispatch(request: RecordedRequest) = if (request.path == "/api/v2/sync/capabilities")
+                capabilities() else MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
         }
         val result = withTimeout(5_000) { engine.triggerSync() }
         assertTrue(result is SyncOutcome.Failure)
         assertEquals(SyncState.ERROR, engine.syncState.value)
         assertNotNull(db.taskDao().getTaskById("cached", owner))
         assertNull(db.syncMetaDao().get("confirmed:$owner"))
+    }
+
+    @Test fun protectedDraftSurvivesAnUnexpectedSnapshotOwnerDuringDiscard() = runBlocking {
+        db.withTransaction {
+            db.taskDao().upsertTask(task("draft", true))
+            engine.recordLocalMutation("task.create", "draft", null, mapOf("title" to "draft"))
+        }
+        val item = db.outboxDao().getPendingItems(owner).single()
+        val affected = engine.discardPreview(item)
+        server.enqueue(capabilities())
+        server.enqueue(response(snapshot().replace(owner, "another-owner")))
+        assertTrue(runCatching { engine.discardLocalMutation(item, affected) }.isFailure)
+        assertEquals(listOf(item), db.outboxDao().getPendingItems(owner))
+        assertTrue(db.taskDao().getTaskById("draft", owner)!!.pendingSync)
+        assertNull(db.taskDao().getTaskById("hub-task", owner))
+    }
+
+    @Test fun discardRefusesUnexpectedDependantsEvenAfterAnExplicitPreview() = runBlocking {
+        db.withTransaction {
+            db.taskDao().upsertTask(task("draft", true))
+            engine.recordLocalMutation("task.create", "draft", null, mapOf("title" to "draft"))
+        }
+        val item = db.outboxDao().getPendingItems(owner).single()
+        val affected = engine.discardPreview(item)
+        db.withTransaction {
+            engine.recordLocalMutation("task.update", "draft", 1, mapOf("title" to "later draft"))
+        }
+        assertTrue(runCatching { engine.discardLocalMutation(item, affected) }.isFailure)
+        assertEquals(0, server.requestCount)
+        assertEquals(2, db.outboxDao().countPending(owner))
+    }
+
+    @Test fun unrelatedDelayedJournalCannotResurrectDeletedTaskAfterFullSnapshot() = runBlocking {
+        db.taskDao().upsertTask(task("deleted"))
+        db.syncJournalDao().defer(RemoteChangeEntity("task", "deleted", 1, taskChange("deleted")))
+        server.enqueue(response("""{"protocolVersion":2,"pagedSnapshot":false}"""))
+        server.enqueue(response(snapshot("only-task")))
+        server.enqueue(response("""{"nextCursor":"7","changes":[],"hasMore":false}"""))
+        assertEquals(SyncOutcome.Success, engine.triggerSync())
+        assertTrue(db.syncJournalDao().deferred().isEmpty())
+        assertNull(db.taskDao().getTaskById("deleted", owner))
+        assertNotNull(db.taskDao().getTaskById("only-task", owner))
+    }
+
+    @Test fun cursorAheadBlocksResetAndPushAndPreservesLocalIntent() = runBlocking {
+        val key = SyncEngine.v2SyncCursorKey(owner)
+        db.syncMetaDao().set(SyncMetaEntity(key, "91"))
+        db.withTransaction {
+            db.taskDao().upsertTask(task("keep", true))
+            engine.recordLocalMutation("task.update", "keep", 1, mapOf("title" to "draft"))
+        }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
+                request.path?.startsWith("/api/v2/sync/pull") == true -> response(
+                    """{"code":"SYNC_CURSOR_EXPIRED","details":{"reason":"cursor_ahead"}}""", 410)
+                else -> response("{}", 500)
+            }
+        }
+        repeat(2) { assertTrue(engine.triggerSync() is SyncOutcome.Failure) }
+        assertEquals(SyncState.INCOMPATIBLE, engine.syncState.value)
+        assertEquals(2, server.requestCount)
+        assertEquals("91", db.syncMetaDao().get(key))
+        assertNull(db.syncMetaDao().get("confirmed:$owner"))
+        assertEquals("draft", db.outboxDao().getPendingItems(owner).single().readableContent())
+        assertTrue(db.taskDao().getTaskById("keep", owner)!!.pendingSync)
+    }
+
+    @Test fun missingCapabilitiesAndStatusNeverAuthorizeFullSnapshot() = runBlocking {
+        db.taskDao().upsertTask(task("keep"))
+        server.enqueue(response("{}", 404))
+        server.enqueue(response("{}", 404))
+        server.enqueue(response(snapshot()))
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        assertEquals(2, server.requestCount)
+        assertNotNull(db.taskDao().getTaskById("keep", owner))
+        assertNull(db.syncMetaDao().get(SyncEngine.v2SyncCursorKey(owner)))
+    }
+
+    @Test fun incompatibleWarmHubCannotWriteThroughPageOrOutbox() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity(SyncEngine.v2SyncCursorKey(owner), "1"))
+        db.taskDao().upsertTask(task("keep"))
+        server.enqueue(response("""{"protocolVersion":3}"""))
+        server.enqueue(response(directory("untrusted")))
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        assertEquals(SyncState.INCOMPATIBLE, engine.syncState.value)
+        assertTrue(engine.loadDirectoryPage(null) is SyncOutcome.Failure)
+        assertEquals(1, server.requestCount)
+        assertNotNull(db.taskDao().getTaskById("keep", owner))
+        assertNull(db.taskDao().getTaskById("untrusted", owner))
+    }
+
+    @Test fun permissionDenialDoesNotPretendSessionOrProtocolExpired() = runBlocking {
+        server.enqueue(response("""{"code":"FORBIDDEN"}""", 403))
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        assertEquals(SyncState.ERROR, engine.syncState.value)
+        assertTrue(engine.lastSyncError.value.orEmpty().contains("权限"))
+        assertTrue(auth.isLoggedIn)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun expiredCursorRecoversThroughPagesWithoutDownloadingLegacySnapshot() = runBlocking {
@@ -511,6 +718,7 @@ class SyncEngineTest {
         val publish = java.util.concurrent.atomic.AtomicBoolean(false)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path?.startsWith("/api/v2/sync/pull") == true -> if (publish.get())
                     response("""{"nextCursor":"7","changes":[${taskChange("missed-notification")}],"hasMore":false}""")
                     else response("""{"nextCursor":"1","changes":[],"hasMore":false}""")
@@ -535,6 +743,7 @@ class SyncEngineTest {
         val release = java.util.concurrent.CountDownLatch(1)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path?.startsWith("/api/v2/sync/pull") == true -> response("""{"nextCursor":"7","changes":[${taskChange("remote-first")}],"hasMore":false}""")
                 request.path == "/api/v2/sync/push" -> { uploading.complete(Unit); release.await(5, java.util.concurrent.TimeUnit.SECONDS); response("{}", 503) }
                 else -> response("{}", 404)
@@ -561,6 +770,7 @@ class SyncEngineTest {
         var requests = 0
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path == "/api/v2/sync/push" -> {
                     val body = api.json.parseToJsonElement(request.body.readUtf8()).jsonObject
                     val item = body.getValue("mutations").jsonArray.single().jsonObject
@@ -624,12 +834,87 @@ class SyncEngineTest {
         engine.setForeground(false)
     }
 
+    @Test fun sameDateCapturesShareOneBatchAndKeepTheirPlacements() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity("v2:sync_cursor:$owner", "1"))
+        db.withTransaction {
+            db.timePointDao().upsertTimePoint(TimePointEntity("local-date", owner, TimePointType.DATE,
+                "2026-10-13", null, "1024", 1, null, null, now, now, pendingSync = true))
+            for (id in listOf("a", "b")) {
+                db.taskDao().upsertTask(task(id, true))
+                db.placementDao().upsertPlacement(PlacementEntity("p-$id", owner, id, "local-date", "1024", 1, now, now, pendingSync = true))
+                engine.recordLocalMutation("task.create", id, null, mapOf(
+                    "title" to id, "localDate" to "2026-10-13", "datePointId" to "local-date", "placementId" to "p-$id",
+                ))
+            }
+        }
+        var pushes = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> response("""{"protocolVersion":2}""")
+                request.path?.startsWith("/api/v2/sync/pull") == true -> response("""{"nextCursor":"7","changes":[],"hasMore":false}""")
+                request.path == "/api/v2/sync/push" -> {
+                    pushes++
+                    val items = api.json.parseToJsonElement(request.body.readUtf8()).jsonObject.getValue("mutations").jsonArray
+                    val results = items.joinToString(",") {
+                        val id = it.jsonObject.getValue("mutationId")
+                        """{"mutationId":$id,"status":"applied","result":{"point":{"id":"hub-date","type":"DATE","localDate":"2026-10-13","rank":"1024","version":1}}}"""
+                    }
+                    response("""{"protocolVersion":2,"results":[$results]}""")
+                }
+                else -> response("{}", 404)
+            }
+        }
+        assertEquals(SyncOutcome.Success, engine.triggerSync())
+        assertEquals(1, pushes)
+        assertEquals("hub-date", db.placementDao().getById("p-a", owner)?.timePointId)
+        assertEquals("hub-date", db.placementDao().getById("p-b", owner)?.timePointId)
+        assertTrue(db.syncJournalDao().guards().isEmpty())
+        assertEquals(0, db.outboxDao().countPending(owner))
+    }
+
+    @Test fun rejectedWriteRemainsProtectedUntilSnapshotRetryCommits() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity("v2:sync_cursor:$owner", "1"))
+        db.withTransaction {
+            db.taskDao().upsertTask(task("rejected", true))
+            engine.recordLocalMutation("task.create", "rejected", null, mapOf("title" to "local draft"))
+        }
+        val id = db.outboxDao().getPendingItems(owner).single().mutationId
+        var snapshots = 0
+        var pushes = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> response("""{"protocolVersion":2}""")
+                request.path?.startsWith("/api/v2/sync/pull") == true -> response("""{"nextCursor":"7","changes":[],"hasMore":false}""")
+                request.path == "/api/v2/sync/push" -> {
+                    pushes++
+                    response("""{"protocolVersion":2,"results":[{"mutationId":"$id","status":"rejected","error":{"code":"VALIDATION_FAILED"}}]}""")
+                }
+                request.path == "/api/v2/sync/snapshot" -> if (++snapshots == 1) response("{}", 503) else response(snapshot())
+                else -> response("{}", 404)
+            }
+        }
+        assertTrue(engine.triggerSync() is SyncOutcome.Failure)
+        assertTrue(db.taskDao().getTaskById("rejected", owner)!!.pendingSync)
+        assertTrue(db.outboxDao().getPendingItems(owner).single().needsReconciliation())
+        engine.stop()
+        engine = SyncEngine(db, api, auth)
+        assertEquals(SyncOutcome.Success, engine.triggerSync())
+        assertNull(db.taskDao().getTaskById("rejected", owner))
+        val retained = db.outboxDao().getPendingItems(owner).single()
+        assertEquals("local draft", retained.readableContent())
+        assertFalse(retained.needsReconciliation())
+        assertEquals(SyncOutcome.Success, engine.triggerSync())
+        assertEquals(2, snapshots)
+        assertEquals(1, pushes)
+    }
+
     @Test fun sessionChangeCancellationDoesNotLeaveTheEngineSyncing() = runBlocking {
         db.syncMetaDao().set(SyncMetaEntity("v2:sync_cursor:$owner", "1"))
         val pullStarted = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/v2/sync/capabilities" -> capabilities()
                 request.path?.startsWith("/api/v2/sync/pull") == true -> {
                     pullStarted.countDown()
                     release.await(5, java.util.concurrent.TimeUnit.SECONDS)

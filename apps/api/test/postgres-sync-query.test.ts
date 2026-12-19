@@ -12,7 +12,8 @@ describe('SqlStore v2 read/write batching', () => {
           rows: [
             {
               owner_ok: true,
-              oldest: '1',
+              floor_seq: '0',
+              head_seq: '3',
               has_more: true,
               changes: [
                 {
@@ -46,7 +47,7 @@ describe('SqlStore v2 read/write batching', () => {
     const pool = {
       query: async (text: string) => {
         queries.push(text);
-        return { rows: [{ owner_ok: true, cursor: '5', oldest: '2' }], rowCount: 1 };
+        return { rows: [{ owner_ok: true, cursor: '5', floor_seq: '1' }], rowCount: 1 };
       },
       end: async () => undefined,
     } as unknown as Pool;

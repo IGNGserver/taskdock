@@ -3,19 +3,43 @@ package com.devtodo.app.data.sync
 import com.devtodo.app.data.local.*
 import kotlinx.serialization.json.*
 
+/**
+ * Sharing a date/event protects its local row during capture but does not make
+ * two unrelated tasks depend on each other. Other protected rows remain
+ * ordered, including the captured task, its note and its own placement.
+ */
+internal fun writeTargets(item: OutboxEntity, guards: List<SyncGuardEntity>): Set<Pair<String, String>> =
+    guards.filterNot { item.command == "task.create" && it.entityType == "timePoint" }
+        .mapTo(mutableSetOf()) { it.entityType to it.entityId }
+
+// References create dependency edges without making two siblings conflict.
+internal fun references(item: OutboxEntity): Set<Pair<String, String>> {
+    val fields = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull() ?: return emptySet()
+    return buildSet {
+        if (item.command == "note.update") add("task" to item.entityId)
+        for ((key, type) in mapOf(
+            "taskId" to "task", "parentFolderId" to "folder", "timePointId" to "timePoint",
+            "workflowId" to "workflow", "stageId" to "workflowStage", "datePointId" to "timePoint",
+        )) {
+            (fields[key] as? JsonPrimitive)?.contentOrNull?.let { add(type to it) }
+        }
+    }
+}
+
 internal fun mutationClosure(
     items: List<OutboxEntity>,
     guards: List<SyncGuardEntity>,
     initialMutationIds: Set<String>,
 ): Set<String> {
     val byMutation = guards.groupBy { it.mutationId }
+    val byId = items.associateBy { it.mutationId }
     val itemOrder = items.associate { it.mutationId to it.id }
     val selected = initialMutationIds.toMutableSet()
     val introducedAt = mutableMapOf<Pair<String, String>, Long>()
     for (mutationId in initialMutationIds) {
         val order = itemOrder[mutationId] ?: Long.MIN_VALUE
-        for (guard in byMutation[mutationId].orEmpty()) {
-            val target = guard.entityType to guard.entityId
+        val item = byId[mutationId] ?: continue
+        for (target in writeTargets(item, byMutation[mutationId].orEmpty())) {
             introducedAt[target] = minOf(introducedAt[target] ?: Long.MAX_VALUE, order)
         }
     }
@@ -23,8 +47,8 @@ internal fun mutationClosure(
     // have applied successfully in the same ordered batch.
     for (item in items.sortedBy { it.id }) {
         if (item.mutationId in selected) continue
-        val targets = byMutation[item.mutationId].orEmpty().map { it.entityType to it.entityId }
-        if (targets.any { (introducedAt[it] ?: Long.MAX_VALUE) < item.id }) {
+        val targets = writeTargets(item, byMutation[item.mutationId].orEmpty())
+        if ((targets + references(item)).any { (introducedAt[it] ?: Long.MAX_VALUE) < item.id }) {
             selected += item.mutationId
             for (target in targets) {
                 introducedAt[target] = minOf(introducedAt[target] ?: Long.MAX_VALUE, item.id)
@@ -32,6 +56,46 @@ internal fun mutationClosure(
         }
     }
     return selected
+}
+
+// Keep the original request and receipt key, but a retired operation owns no
+// local row and must not protect a missing folder during snapshot reconciliation.
+internal fun OutboxEntity.isRetiredFolderStatus(): Boolean =
+    command == "folder.update" && runCatching {
+        val payload = Json.parseToJsonElement(payloadJson).jsonObject
+        "status" in payload && "title" !in payload
+    }.getOrDefault(false)
+
+internal const val RECONCILED = "TERMINAL:RECONCILED:"
+internal fun OutboxEntity.needsReconciliation() =
+    lastError?.let { it.startsWith("TERMINAL:") && !it.startsWith(RECONCILED) &&
+        !it.startsWith("TERMINAL:CLIENT_UPGRADE_REQUIRED") } == true
+
+internal fun OutboxEntity.blocksDependants() = lastError?.let {
+    it.startsWith("CONFLICT:") || it.startsWith("CLIENT_UPGRADE_REQUIRED") ||
+        (it.startsWith("TERMINAL:") && !it.startsWith(RECONCILED))
+} == true
+
+internal fun conflictSnapshot(error: String): JsonObject? = runCatching {
+    val root = Json.parseToJsonElement(error).jsonObject
+    ((root["details"] as? JsonObject)?.get("server") as? JsonObject)
+        ?: (root["server"] as? JsonObject) ?: root.takeIf { "version" in it }
+}.getOrNull()
+
+internal fun OutboxEntity.editableField(): String? = when (command) {
+    "task.create", "task.update" -> "title"
+    "note.update" -> "contentMarkdown"
+    else -> null
+}?.takeIf { field ->
+    runCatching { (Json.parseToJsonElement(payloadJson).jsonObject[field] as? JsonPrimitive)?.isString == true }
+        .getOrDefault(false)
+}
+
+internal fun OutboxEntity.readableContent(): String {
+    val payload = runCatching { Json.parseToJsonElement(payloadJson).jsonObject }.getOrNull() ?: return payloadJson
+    return listOf("title", "name", "contentMarkdown", "status", "localDate")
+        .mapNotNull { (payload[it] as? JsonPrimitive)?.contentOrNull }
+        .joinToString(" · ").ifBlank { payloadJson }
 }
 
 /** Reference-counted protection, including the entities affected by cascades. */
@@ -44,6 +108,7 @@ class MutationGuards(private val db: AppDatabase, private val json: Json) {
     }
 
     suspend fun track(item: OutboxEntity, additionalTargets: Set<Pair<String, String>> = emptySet()) {
+        if (item.isRetiredFolderStatus()) return
         val payload = json.parseToJsonElement(item.payloadJson).jsonObject
         val targets = additionalTargets.toMutableSet()
         fun add(type: String, id: String?) { if (id != null) targets += type to id }
@@ -106,7 +171,7 @@ class MutationGuards(private val db: AppDatabase, private val json: Json) {
     }
 
     suspend fun release(item: OutboxEntity) {
-        val affected = db.syncJournalDao().guards().filter { it.mutationId == item.mutationId }
+        val affected = db.syncJournalDao().guardsFor(item.mutationId)
         db.syncJournalDao().release(item.mutationId)
         affected.forEach { guard ->
             if (db.syncJournalDao().guardCount(guard.entityType, guard.entityId) == 0) {

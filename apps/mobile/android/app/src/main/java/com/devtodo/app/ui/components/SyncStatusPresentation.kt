@@ -33,14 +33,15 @@ internal fun resolveSyncBanner(
 ): SyncBannerContent {
     val fresh = pageVerified || (recent && progress.complete)
 
+    val summary = checkedLabel + if (pendingCount > 0) " · $pendingCount 项待同步" else ""
     fun compact(message: String, progress: Boolean = false) = SyncBannerContent(
-        mode = SyncBannerMode.COMPACT, message = message, detail = null, showProgress = progress,
+        mode = SyncBannerMode.COMPACT, message = if (message == summary) summary else "$message · $summary", detail = null, showProgress = progress,
     )
 
     fun error(message: String) = SyncBannerContent(
         mode = SyncBannerMode.ERROR,
         message = message,
-        detail = checkedLabel,
+        detail = listOfNotNull(summary, lastSyncError, pendingIssue).joinToString(" · "),
         showRetry = true,
     )
 
@@ -51,7 +52,7 @@ internal fun resolveSyncBanner(
     ) = SyncBannerContent(
         mode = SyncBannerMode.WARNING,
         message = message,
-        detail = checkedLabel,
+        detail = listOfNotNull(summary, pageError).joinToString(" · "),
         showRetry = retry,
         showProgress = showProgress,
     )
@@ -61,11 +62,11 @@ internal fun resolveSyncBanner(
             error(if (cached) "离线 · 显示本地缓存" else "离线 · 暂无本地缓存")
 
         state == SyncState.AUTH_REQUIRED -> error("登录需要恢复 · 本地缓存已保留")
-        state == SyncState.INCOMPATIBLE -> error("中枢协议不兼容 · 本地缓存已保留")
+        state == SyncState.INCOMPATIBLE -> error("已暂停同步 · 本地缓存已保留")
         pendingIssue != null -> SyncBannerContent(
             mode = SyncBannerMode.ERROR,
             message = pendingIssue,
-            detail = "本地内容已保留，可在设置中查看待处理操作",
+            detail = "$summary · 本地内容已保留，可在设置中处理",
         )
         state == SyncState.SERVER_UNAVAILABLE -> error("中枢服务暂不可用 · 已保留缓存")
         state == SyncState.ERROR ->
@@ -74,7 +75,7 @@ internal fun resolveSyncBanner(
         lastSyncError != null ->
             error(if (cached) "更新失败 · 已保留缓存，稍后自动重试" else "首次加载失败 · 稍后自动重试")
 
-        pageError != null && !fresh ->
+        pageError != null ->
             warning("当前页面更新失败 · 已保留缓存", retry = !checking)
 
         progress.totalPages > 0 ->
@@ -91,11 +92,11 @@ internal fun resolveSyncBanner(
             warning(
                 if (cached) "数据尚未核验 · 当前内容可能不是最新" else "尚未加载中枢数据",
                 retry = !checking,
-                showProgress = !cached,
+                showProgress = checking,
             )
 
         pendingCount > 0 ->
-            compact("$checkedLabel · $pendingCount 项待同步", progress = checking)
+            compact(summary, progress = checking)
 
         else -> SyncBannerContent(
             mode = SyncBannerMode.COMPACT,

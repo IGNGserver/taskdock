@@ -31,7 +31,7 @@ Web/PWA 直接加载 React Web 产物，并通过浏览器的 Fetch、Cookie、I
 5. 每次版本更新都检查 `baseVersion`；失败返回 `VERSION_CONFLICT` 和服务器快照。
 6. mutation receipt、领域写入、版本递增和 change feed 在同一 Store mutation 中提交。
 7. 整树删除先由 `POST /api/v2/folders/:id/delete-preview` 生成短时 token 和 subtree fingerprint，再通过 `DELETE /api/v2/folders/:id/tree` 执行；fingerprint 变化或 token 过期时 fail-closed，并为 Folder、Task、Note、Step、Placement、Membership 产生 tombstone。
-8. Folder 的 `status` 是文件夹自身持久化的显式三态；`aggregate` 的计数由未删除后代 Task 迭代派生，不进入持久化状态或 change feed。
+8. Folder 只组织项目和嵌套任务，没有自己的状态、生命周期或选择器；`aggregate` 只包含由未删除后代 Task 派生出的 `todoCount/inProgressCount/doneCount/totalCount`，不进入持久化状态或 change feed。排序时文件夹始终按 rank 成组在前，Task 仍按 `IN_PROGRESS → TODO → DONE`、rank、id 排序。既有数据库与 Android Room schema 的旧 folders 状态列原样保留为兼容遗留数据，新代码不读取、不写入、不排序或公开；不新增删除列的迁移。
 9. 同一 Task 可进入多个 Workflow；同一 Workflow 内活动 Membership 唯一。TaskStep 的状态和 completedAt 独立于 Task.status。
 
 ## ADR

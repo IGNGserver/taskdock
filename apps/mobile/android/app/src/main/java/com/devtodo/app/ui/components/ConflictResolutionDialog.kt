@@ -1,227 +1,128 @@
 package com.devtodo.app.ui.components
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.devtodo.app.data.local.ConflictEntity
-import com.devtodo.app.ui.theme.TaskDockShapes
+import com.devtodo.app.data.local.OutboxEntity
+import com.devtodo.app.data.sync.conflictSnapshot
+import com.devtodo.app.data.sync.editableField
+import com.devtodo.app.data.sync.readableContent
+import com.devtodo.app.ui.screens.MainViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.*
 
 @Composable
 fun ConflictResolutionDialog(
-    conflict: ConflictEntity,
+    item: OutboxEntity,
+    conflict: ConflictEntity?,
+    viewModel: MainViewModel,
     onDismiss: () -> Unit,
-    onResolve: (strategy: String, mergedPayloadJson: String?) -> Unit,
+    onDiscard: () -> Unit,
 ) {
-    var mergedJson by rememberSaveable(conflict.id) {
-        mutableStateOf(conflict.localJson)
+    val hasConflict = item.lastError?.startsWith("CONFLICT:") == true
+    val rejected = item.lastError?.startsWith("TERMINAL:") == true
+    val field = remember(item) { item.editableField() }
+    val original = remember(item) {
+        field?.let { Json.parseToJsonElement(item.payloadJson).jsonObject[it]?.jsonPrimitive?.content }
     }
-    var showEditMerge by rememberSaveable(conflict.id) {
-        mutableStateOf(false)
+    var text by remember(item) { mutableStateOf(original.orEmpty()) }
+    var remote by remember(item, conflict) {
+        mutableStateOf(conflict?.serverJson?.let(::conflictSnapshot))
     }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .fillMaxHeight(0.88f),
-            shape = TaskDockShapes.LargeIncreased,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                // Header
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "版本冲突解决",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "命令: ${conflict.command ?: conflict.entityType} · 实体ID: ${conflict.entityId.take(12)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                // Comparison Views (Local vs Server)
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    // Local intent card
-                    Surface(
-                        shape = TaskDockShapes.Medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "本地意图 (Local Payload)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        MaterialTheme.colorScheme.surface,
-                                        TaskDockShapes.Small,
-                                    )
-                                    .padding(8.dp)
-                                    .horizontalScroll(rememberScrollState()),
-                            ) {
-                                Text(
-                                    text = conflict.localJson,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                )
-                            }
-                        }
-                    }
-
-                    // Server version card
-                    Surface(
-                        shape = TaskDockShapes.Medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "服务器版本 (Server Error/State)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.tertiary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        MaterialTheme.colorScheme.surface,
-                                        TaskDockShapes.Small,
-                                    )
-                                    .padding(8.dp)
-                                    .horizontalScroll(rememberScrollState()),
-                            ) {
-                                Text(
-                                    text = conflict.serverJson,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                )
-                            }
-                        }
-                    }
-
-                    if (showEditMerge) {
-                        Surface(
-                            shape = TaskDockShapes.Medium,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "合并后的 Payload JSON",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                OutlinedTextField(
-                                    value = mergedJson,
-                                    onValueChange = { mergedJson = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    minLines = 4,
-                                    maxLines = 8,
-                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    shape = TaskDockShapes.Small,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Action Bar
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilledTonalButton(
-                            onClick = { onResolve("server", null) },
-                            modifier = Modifier.weight(1f),
-                            shape = TaskDockShapes.FullPill,
-                        ) {
-                            Text("采纳服务端版本")
-                        }
-                        FilledTonalButton(
-                            onClick = { onResolve("local", null) },
-                            modifier = Modifier.weight(1f),
-                            shape = TaskDockShapes.FullPill,
-                        ) {
-                            Text("保留本地并重试")
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (!showEditMerge) {
-                            OutlinedButton(
-                                onClick = { showEditMerge = true },
-                                modifier = Modifier.weight(1f),
-                                shape = TaskDockShapes.FullPill,
-                            ) {
-                                Text("编辑合并版本")
-                            }
-                        } else {
-                            Button(
-                                onClick = { onResolve("merged", mergedJson) },
-                                modifier = Modifier.weight(1f),
-                                shape = TaskDockShapes.FullPill,
-                            ) {
-                                Text("提交合并结果")
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = { onResolve("discard", null) },
-                            modifier = Modifier.weight(1f),
-                            shape = TaskDockShapes.FullPill,
-                        ) {
-                            Text("放弃本次操作")
-                        }
-                    }
-
-                    TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                    ) {
-                        Text("稍后处理")
-                    }
-                }
+    var loading by remember(item) { mutableStateOf(false) }
+    val version = (remote?.get("version") as? JsonPrimitive)?.longOrNull
+    LaunchedEffect(item, conflict) {
+        if (hasConflict && version == null && item.command in setOf("task.update", "note.update")) {
+            loading = true
+            try {
+                remote = viewModel.readConflictVersion(item)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                remote = null
+            } finally {
+                loading = false
             }
         }
     }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(when {
+                hasConflict -> "核对两个版本"
+                rejected -> "本地操作未能提交"
+                else -> "等待中枢确认"
+            })
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("本机 · ${item.command}", style = MaterialTheme.typography.labelLarge)
+                SelectionContainer { Text(item.readableContent()) }
+                if (hasConflict) {
+                    Text(when {
+                        loading -> "正在读取中枢版本…"
+                        version == null -> "暂时无法确定中枢版本，已保留本地修改。联网后重新打开此页核对。"
+                        else -> "中枢 · 版本 $version"
+                    }, style = MaterialTheme.typography.labelLarge)
+                    remote?.let { snapshot ->
+                        val values = listOf("title", "contentMarkdown", "name", "status", "localDate").mapNotNull {
+                            (snapshot[it] as? JsonPrimitive)?.contentOrNull
+                        }
+                        SelectionContainer { Text(values.joinToString("\n").ifBlank { "无可预览的正文" }) }
+                    }
+                }
+                if (rejected) {
+                    val reason = item.lastError.orEmpty().substringAfter("TERMINAL:").removePrefix("RECONCILED:")
+                    val message = runCatching {
+                        Json.parseToJsonElement(reason).jsonObject["message"]?.jsonPrimitive?.content
+                    }.getOrNull()
+                    Text(message ?: when {
+                        "CLIENT_UPGRADE_REQUIRED" in reason -> "本地操作需要新版客户端支持"
+                        "DEPENDENCY_REJECTED" in reason -> "请先处理前一项未提交的修改"
+                        "payload exceeds" in reason -> "内容超过单次提交上限，请缩短后重试"
+                        else -> "中枢未接受此操作，原文可长按复制"
+                    })
+                }
+                if ((hasConflict || rejected) && field != null) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        label = { Text(if (field == "title") "修正标题" else "修正备注") },
+                        minLines = 2,
+                        maxLines = 8,
+                        isError = field == "title" && text.trim().length !in 1..500,
+                    )
+                }
+                TextButton(onClick = onDiscard) { Text("查看放弃本地修改的影响", color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            val changed = original != null && text != original
+            TextButton(
+                enabled = (!hasConflict || (conflict != null && version != null)) &&
+                    (field != "title" || text.trim().length in 1..500),
+                onClick = {
+                    if (hasConflict) {
+                        if (conflict != null) remote?.let {
+                            viewModel.resolveConflict(conflict, it, text.takeIf { changed }, onDismiss)
+                        }
+                    } else viewModel.retryOutboxItem(item, text.takeIf { changed }, onDismiss)
+                },
+            ) {
+                Text(when {
+                    changed -> "提交修正"
+                    hasConflict -> "保留本地并重试"
+                    else -> "重新提交"
+                })
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("稍后处理") } },
+    )
 }

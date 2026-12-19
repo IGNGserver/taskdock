@@ -1,8 +1,15 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DevTodoDatabase } from '@devtodo/sync-client';
+import { DevTodoDatabase, V2SyncEngine } from '@devtodo/sync-client';
 import { uuidv7 } from '@devtodo/contracts';
-import { mutationV2, quickCaptureV2, requestV2 } from '../src/api.js';
+import {
+  createSyncEngine,
+  mutationV2,
+  quickCaptureV2,
+  requestV2,
+  setAccessToken,
+} from '../src/api.js';
+import { failureDescription, incompatibility, olderThan, pageState } from '../src/sync-status.js';
 import {
   activateLocalCache,
   cacheResponse,
@@ -18,6 +25,7 @@ beforeEach(() => {
   vi.stubGlobal('navigator', { onLine: true });
 });
 afterEach(async () => {
+  setAccessToken(null);
   deactivateLocalCache(db);
   await db.delete();
   vi.unstubAllGlobals();
@@ -25,6 +33,196 @@ afterEach(async () => {
 });
 
 describe('v2 local-first reads', () => {
+  it('distinguishes release skew, a real minimum, a missing protocol and a proxy error', () => {
+    expect(
+      incompatibility({ serverVersion: '2.5.0', protocolVersion: 2 }, '2.1.0'),
+    ).toBeUndefined();
+    expect(
+      incompatibility({ supportedSyncProtocols: [2, 3], minClientVersion: '2.0.0' }, '2.1.0'),
+    ).toBeUndefined();
+    expect(olderThan('2.1.0-rc.9', '2.1.0-rc.10')).toBe(true);
+    expect(incompatibility({ minClientVersion: '2.1.0' }, '2.1.0-rc.11')).toContain('更新');
+    expect(incompatibility({ minClientVersion: 'unknown' }, '2.1.0')).toContain('无法核实');
+    expect(
+      incompatibility({ protocolVersion: 3, supportedSyncProtocols: [2, 3] }, '2.1.0'),
+    ).toContain('协议');
+    expect(incompatibility({ supportedSyncProtocols: [3] }, '2.1.0')).toContain('协议');
+    expect(failureDescription({ status: 403 })).toContain('权限');
+    expect(failureDescription({ status: 502 })).toContain('网关');
+  });
+
+  it.each([2, 3, undefined])(
+    'requires a positive legacy status after a 404 (protocol %s)',
+    async (protocolVersion) => {
+      setAccessToken('fixture');
+      const engine = createSyncEngine(db);
+      await db.syncMeta.put({ key: 'v2:cursor', value: '3' });
+      const fetch = vi.fn(async (path: string) => {
+        if (path.includes('/sync/capabilities')) return Response.json({}, { status: 404 });
+        if (path.includes('/sync/status')) return Response.json({ protocolVersion });
+        if (path.includes('/sync/pull'))
+          return Response.json({ changes: [], nextCursor: '3', hasMore: false });
+        throw new Error('unexpected request');
+      });
+      vi.stubGlobal('fetch', fetch);
+      if (protocolVersion === 2) await engine.sync();
+      else await expect(engine.sync()).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledTimes(protocolVersion === 2 ? 3 : 2);
+    },
+  );
+
+  it('stops on HTML proxy errors and preserves edits on explicit protocol mismatch', async () => {
+    setAccessToken('fixture');
+    const engine = createSyncEngine(db);
+    await engine.queue({
+      command: 'task.update',
+      entityId: uuidv7(),
+      baseVersion: 1,
+      occurredAt: new Date().toISOString(),
+      payload: { status: 'DONE' },
+    });
+    const pending = await db.outbox.toArray();
+    expect(pending).toHaveLength(1);
+    const fetch = vi.fn(
+      async () =>
+        new Response('<html>proxy</html>', {
+          status: 404,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    await expect(engine.sync()).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(fetch).toHaveBeenCalledOnce();
+    fetch.mockImplementation(async () => Response.json({ protocolVersion: 3 }));
+    await expect(engine.sync()).rejects.toThrow('协议');
+    expect(await db.outbox.toArray()).toEqual(pending);
+    expect(await db.syncMeta.get('v2:cursor')).toBeUndefined();
+  });
+
+  it('protects cached data and the outbox when the same address points to a different hub', async () => {
+    setAccessToken('fixture');
+    const engine = createSyncEngine(db);
+    await db.syncMeta.put({ key: 'v2:hub', value: 'original' });
+    await db.syncMeta.put({ key: 'v2:cursor', value: '20' });
+    await engine.queue({
+      command: 'note.update',
+      entityId: uuidv7(),
+      payload: { contentMarkdown: 'keep' },
+      baseVersion: 1,
+      occurredAt: new Date().toISOString(),
+    });
+    const fetch = vi.fn(async () => Response.json({ hubId: 'other', protocolVersion: 2 }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(engine.sync()).rejects.toThrow('身份已变化');
+    await expect(mutationV2('POST', '/tasks', { title: 'test' })).rejects.toThrow('身份已变化');
+    expect(fetch).toHaveBeenCalledOnce();
+    expect((await db.syncMeta.get('v2:cursor'))?.value).toBe('20');
+    expect(await db.outbox.count()).toBe(1);
+  });
+
+  it('keeps the newer pull and membership when an older Today GET arrives late', async () => {
+    const id = uuidv7();
+    const path = '/today?localDate=2026-10-20';
+    const old = { id, parentFolderId: null, title: 'old', status: 'TODO', rank: '1', version: 1 };
+    const fresh = { ...old, version: 2, title: 'current' };
+    const point = { id: uuidv7(), localDate: '2026-10-20', type: 'DATE', version: 1 };
+    const placement = { id: uuidv7(), taskId: id, timePointId: point.id, rank: '1', version: 1 };
+    const value = { point, items: [{ ...placement, task: old }] };
+    await cacheResponse('/v2' + path, value);
+    await db.syncMeta.put({ key: 'v2:cursor', value: '41' });
+    let finish!: (reply: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    );
+    await requestV2(path);
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    const engine = new V2SyncEngine(db, uuidv7(), {
+      snapshot: vi.fn(),
+      push: vi.fn(),
+      pull: async () => ({
+        nextCursor: '42',
+        hasMore: false,
+        changes: [
+          {
+            seq: '42',
+            entityId: id,
+            entityVersion: 2,
+            entityType: 'task',
+            operation: 'upsert',
+            snapshot: fresh,
+          },
+        ],
+      }),
+    });
+    await engine.sync();
+    finish(Response.json(value));
+    await vi.waitFor(() => expect(pageState(path)?.refreshing).toBe(false));
+    expect(await readCachedV2(path)).toMatchObject({ items: [{ task: { title: 'current' } }] });
+    expect((await db.syncMeta.get('v2:cursor'))?.value).toBe('42');
+    await cacheResponse('/v2' + path, value);
+    expect((await db.tasks.get(id))?.version).toBe(2);
+  });
+
+  it('refuses incomplete Today responses and invalidates derived views for subtree deletion', async () => {
+    const path = '/today?localDate=2026-10-20';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ point: null, items: [], complete: false })),
+    );
+    await expect(requestV2(path)).rejects.toThrow('页面数据不完整');
+    expect(await readCachedV2(path)).toBeUndefined();
+    await db.syncMeta.put({ key: 'v2:cursor', value: '5' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ deleted: true })),
+    );
+    await mutationV2('DELETE', `/folders/${uuidv7()}/tree`, {});
+    expect(await db.syncMeta.get('v2:read-invalidated')).toBeDefined();
+  });
+  it('strips legacy directory projections without losing version and deletion guards', async () => {
+    const id = uuidv7();
+    const path = '/tree/children?parentFolderId=root&limit=2';
+    const folder = {
+      id,
+      parentFolderId: null,
+      title: 'live',
+      rank: '1024',
+      version: 2,
+      status: 'DONE',
+      completedAt: 'old',
+    };
+    const aggregate = {
+      status: 'DONE',
+      todoCount: 0,
+      inProgressCount: 0,
+      doneCount: 1,
+      totalCount: 1,
+    };
+    await cacheResponse(
+      '/v2' + path,
+      { items: [{ kind: 'FOLDER', folder, aggregate }], nextCursor: null },
+      {},
+    );
+    const stored = await db.syncMeta.get('v2:directory-page:root:2:');
+    expect(stored).toBeDefined();
+    expect(stored!.value).not.toMatch(/status|completedAt/);
+    expect(await db.folders.get(id)).not.toHaveProperty('status');
+    await expect(
+      cacheResponse('/v2/folders', { items: [{ ...folder, version: 1, title: 'stale' }] }, {}),
+    ).rejects.toThrow();
+    expect(await db.folders.get(id)).toMatchObject({ title: 'live', version: 2 });
+    await db.folders.update(id, { deletedAt: new Date().toISOString() });
+    await expect(cacheResponse('/v2/folders/' + id, folder, {})).rejects.toThrow();
+    expect(await readCachedV2(path)).toMatchObject({ items: [] });
+    expect(await db.tasks.get(id)).toBeUndefined();
+  });
+
   it('reopens only exact covered directory pages during bootstrap and projects pending edits', async () => {
     const id = uuidv7();
     const speculative = uuidv7();
@@ -33,6 +231,8 @@ describe('v2 local-first reads', () => {
       id,
       parentFolderId: null,
       title: 'covered',
+      referenceId: 'FIX-1',
+      completedAt: null,
       status: 'TODO' as const,
       rank: '1',
       version: 1,
@@ -69,6 +269,8 @@ describe('v2 local-first reads', () => {
         id: uuidv7(),
         parentFolderId: null,
         title: `task ${index}`,
+        referenceId: `FIX-${index + 1}`,
+        completedAt: null,
         status: 'TODO' as const,
         rank: String(index + 1),
         version: 1,
@@ -263,6 +465,8 @@ describe('v2 local-first reads', () => {
       id,
       parentFolderId: null,
       title: 'delete me',
+      referenceId: 'FIX-1',
+      completedAt: null,
       status: 'TODO',
       rank: '1',
       version: 1,
@@ -327,6 +531,8 @@ describe('v2 local-first reads', () => {
       id,
       parentFolderId: null,
       title: 'before',
+      referenceId: 'FIX-1',
+      completedAt: null,
       status: 'TODO',
       rank: '1024',
       version: 1,
@@ -453,7 +659,7 @@ describe('v2 local-first reads', () => {
     }
   });
 
-  it('defaults offline folders to TODO and updates explicit folder status via PATCH', async () => {
+  it('creates/renames offline folders without lifecycle fields and no-ops legacy status-only PATCH', async () => {
     await db.syncMeta.put({ key: 'v2:cursor', value: '1' });
     const storage = new Map<string, string>();
     vi.stubGlobal('localStorage', {
@@ -470,36 +676,137 @@ describe('v2 local-first reads', () => {
     const created = (await mutationV2('POST', '/folders', {
       parentFolderId: null,
       title: '迭代目录',
+      status: 'DONE',
     })) as {
       id: string;
-      status: string;
-      completedAt: string | null;
       version: number;
     };
-    expect(created).toMatchObject({
-      status: 'TODO',
-      completedAt: null,
-      version: 1,
-    });
-    const updated = (await mutationV2('PATCH', `/folders/${created.id}`, {
+    expect(created).toMatchObject({ version: 1 });
+    expect(created).not.toHaveProperty('status');
+    expect(created).not.toHaveProperty('completedAt');
+
+    const statusOnly = (await mutationV2('PATCH', `/folders/${created.id}`, {
       status: 'DONE',
+      baseVersion: 99,
+    })) as {
+      id: string;
+      title: string;
+      version: number;
+    };
+    expect(statusOnly).toMatchObject({ id: created.id, title: '迭代目录', version: 1 });
+    expect(statusOnly).not.toHaveProperty('status');
+    expect(statusOnly).not.toHaveProperty('completedAt');
+    expect(await db.outbox.count()).toBe(1);
+    expect(await db.syncMeta.get('v2:cursor')).toMatchObject({ value: '1' });
+
+    const renamed = (await mutationV2('PATCH', `/folders/${created.id}`, {
+      title: '改名目录',
+      status: 'IN_PROGRESS',
       baseVersion: 1,
     })) as {
       id: string;
-      status: string;
-      completedAt: string | null;
+      title: string;
       version: number;
     };
-    expect(updated.status).toBe('DONE');
-    expect(updated.completedAt).toEqual(expect.any(String));
-    expect(updated.version).toBe(2);
+    expect(renamed).toMatchObject({
+      id: created.id,
+      title: '改名目录',
+      version: 2,
+    });
+    expect(renamed).not.toHaveProperty('status');
+    expect(renamed).not.toHaveProperty('completedAt');
+    const outbox = await db.outbox.toArray();
+    expect(outbox.map((item) => item.command)).toEqual(['folder.create', 'folder.update']);
+    expect(outbox[0]!.payload).toEqual({ parentFolderId: null, title: '迭代目录' });
+    expect(outbox[1]!.payload).toEqual({ title: '改名目录' });
+
     const children = await requestV2<{
-      items: Array<{ kind: string; aggregate?: { status: string } }>;
+      items: Array<{
+        kind: string;
+        folder?: Record<string, unknown>;
+        aggregate?: Record<string, unknown>;
+      }>;
     }>('/tree/children?parentFolderId=root&limit=100');
     expect(children.items[0]).toMatchObject({
       kind: 'FOLDER',
-      aggregate: { status: 'DONE' },
+      folder: { id: created.id, title: '改名目录' },
+      aggregate: { totalCount: 0 },
     });
+    expect(children.items[0]!.folder).not.toHaveProperty('status');
+    expect(children.items[0]!.aggregate).not.toHaveProperty('status');
+  });
+
+  it('moves offline folders without a status and keeps task status guards', async () => {
+    await db.syncMeta.put({ key: 'v2:cursor', value: '1' });
+    const now = new Date().toISOString();
+    await db.folders.bulkPut([
+      {
+        id: 'f-a',
+        parentFolderId: null,
+        title: 'A',
+        rank: '1024',
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      },
+      {
+        id: 'f-b',
+        parentFolderId: null,
+        title: 'B',
+        rank: '2048',
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      },
+    ]);
+    vi.stubGlobal('navigator', { onLine: false });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    );
+    await mutationV2('POST', '/tree/items/move', {
+      item: { kind: 'FOLDER', id: 'f-b' },
+      parentFolderId: null,
+      before: { kind: 'FOLDER', id: 'f-a' },
+      expectedStatus: 'DONE',
+      baseVersion: 1,
+    });
+    const moved = await db.folders.toArray();
+    const ordered = moved.sort((left, right) => (BigInt(left.rank) < BigInt(right.rank) ? -1 : 1));
+    expect(ordered.map((folder) => folder.id)).toEqual(['f-b', 'f-a']);
+    const outbox = await db.outbox.toArray();
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]!.payload).not.toHaveProperty('expectedStatus');
+    expect(outbox[0]!.payload).toMatchObject({
+      item: { kind: 'FOLDER', id: 'f-b' },
+      parentFolderId: null,
+    });
+
+    const taskId = uuidv7();
+    await db.tasks.put({
+      id: taskId,
+      referenceId: 'TASK-LOCAL',
+      parentFolderId: null,
+      title: '任务',
+      status: 'TODO',
+      rank: '1024',
+      version: 1,
+      completedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    });
+    await expect(
+      mutationV2('POST', '/tree/items/move', {
+        item: { kind: 'TASK', id: taskId },
+        parentFolderId: null,
+        baseVersion: 1,
+      }),
+    ).rejects.toThrow('任务状态无效');
   });
 
   it('aggregates nested directories without counting orphan or cyclic tasks', async () => {
@@ -546,13 +853,19 @@ describe('v2 local-first reads', () => {
       }),
     );
     const children = await requestV2<{
-      items: Array<{ kind: string; folder: { id: string }; aggregate: { totalCount: number } }>;
+      items: Array<{
+        kind: string;
+        folder: { id: string; status?: unknown };
+        aggregate: { totalCount: number; status?: unknown };
+      }>;
     }>('/tree/children?parentFolderId=root');
     expect(children.items).toHaveLength(1);
     expect(children.items[0]).toMatchObject({
       folder: { id: 'root' },
       aggregate: { totalCount: 1 },
     });
+    expect(children.items[0]!.folder).not.toHaveProperty('status');
+    expect(children.items[0]!.aggregate).not.toHaveProperty('status');
   });
 
   it('rebalances offline steps atomically and captures every changed sibling', async () => {

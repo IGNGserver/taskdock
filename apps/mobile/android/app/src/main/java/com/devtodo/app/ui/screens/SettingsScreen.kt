@@ -27,7 +27,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.devtodo.app.data.local.ConflictEntity
+import com.devtodo.app.data.sync.readableContent
 import com.devtodo.app.data.local.OutboxEntity
 import com.devtodo.app.data.sync.SyncState
 import com.devtodo.app.ui.components.ActionMenu
@@ -53,12 +53,16 @@ fun SettingsScreen(
     onLogout: () -> Unit,
     onBack: (() -> Unit)? = null,
 ) {
+    val hubInfo by viewModel.hubInfo.collectAsStateWithLifecycle()
     val sync by viewModel.syncState.collectAsStateWithLifecycle()
     val error by viewModel.lastSyncError.collectAsStateWithLifecycle()
     val theme by viewModel.themeMode.collectAsStateWithLifecycle()
     val dynamic by viewModel.dynamicColor.collectAsStateWithLifecycle()
     val black by viewModel.pureBlack.collectAsStateWithLifecycle()
     val pending by viewModel.pendingOutboxItems.collectAsStateWithLifecycle()
+    val paused = pending.count {
+        it.lastError?.startsWith("CONFLICT:") == true || it.lastError?.startsWith("TERMINAL:") == true
+    }
     val conflicts by viewModel.unresolvedConflicts.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val updateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
@@ -69,7 +73,7 @@ fun SettingsScreen(
     var confirmOrigin by rememberSaveable { mutableStateOf<String?>(null) }
     var logout by rememberSaveable { mutableStateOf(false) }
     var discard by remember { mutableStateOf<OutboxEntity?>(null) }
-    var selectedConflict by remember { mutableStateOf<ConflictEntity?>(null) }
+    var reviewing by remember { mutableStateOf<OutboxEntity?>(null) }
     var queue by rememberSaveable { mutableStateOf(false) }
     var showTimezone by rememberSaveable { mutableStateOf(false) }
     var hideWidgetTitles by rememberSaveable {
@@ -111,10 +115,10 @@ fun SettingsScreen(
             ExpressiveSyncSummaryCard(
                 username = viewModel.authManager.username ?: "当前账户",
                 state = sync,
-                pendingCount = pending.size,
+                pendingCount = pending.size - paused,
                 conflictCount = conflicts.size,
                 error = error,
-                onSync = viewModel::syncNow,
+                onSync = if (sync == SyncState.INCOMPATIBLE) viewModel::checkHubCompatibility else viewModel::syncNow,
                 onReauthenticate = { logout = true },
             )
 
@@ -132,6 +136,11 @@ fun SettingsScreen(
                 description = serverSummary(viewModel.authManager.hubOrigin),
             ) {
                 SettingsActionRow(
+                    title = "同步兼容性",
+                    subtitle = hubInfo ?: "连接后显示中枢和协议版本",
+                    actionLabel = "核验",
+                ) { viewModel.checkHubCompatibility() }
+                SettingsActionRow(
                     title = "中枢服务地址",
                     subtitle = "完整地址只在编辑时显示",
                     actionLabel = "更改",
@@ -144,7 +153,7 @@ fun SettingsScreen(
             // Sync Queue Group
             ExpressiveSettingsGroup(
                 title = "离线同步队列",
-                description = "${pending.size} 项本地待提交 · ${conflicts.size} 项冲突",
+                description = "${pending.size - paused} 项待上传 · $paused 项暂停 · ${conflicts.size} 项冲突",
             ) {
                 SettingsActionRow(
                     title = "本地待处理队列",
@@ -162,42 +171,39 @@ fun SettingsScreen(
                         shrinkVertically(com.devtodo.app.ui.theme.TaskDockMotion.springSpatial()),
                 ) {
                     Column(Modifier.padding(bottom = 8.dp)) {
-                        if (conflicts.isNotEmpty()) {
-                            Text(
-                                text = "存在待解决的版本冲突。点击冲突条目可选择采纳服务器、保留本地或编辑合并。",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        conflicts.forEach { conflict ->
-                            ListItem(
-                                headlineContent = { Text(conflict.command ?: conflict.entityType) },
-                                supportingContent = { Text("记录 ID: ${conflict.entityId.take(8)} · 点击处理冲突") },
-                                trailingContent = {
-                                    TextButton(onClick = { selectedConflict = conflict }) {
-                                        Text("解决")
-                                    }
-                                },
-                                modifier = Modifier.clickable { selectedConflict = conflict },
-                                colors = transparentListItemColors(),
-                            )
+                        val unresolved = conflicts.associateBy { it.mutationId }
+                        val pendingIds = pending.map { it.mutationId }.toSet()
+                        conflicts.filter { it.mutationId !in pendingIds }.forEach { old ->
+                            Text("旧版冲突未关联到队列，请长按复制后核对", Modifier.padding(horizontal = 16.dp))
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                Text(old.localJson, Modifier.padding(16.dp))
+                            }
                         }
                         pending.forEach { item ->
+                            val conflict = item.lastError?.startsWith("CONFLICT:") == true
+                            val rejected = item.lastError?.startsWith("TERMINAL:") == true
+                            val label = when {
+                                conflict -> "版本冲突，点按核对"
+                                rejected -> "未能提交，点按查看原文并修正"
+                                item.mutationId in unresolved -> "已重新排队，等待中枢确认"
+                                else -> "已存本机，等待提交"
+                            }
                             ListItem(
-                                headlineContent = { Text(item.command) },
-                                supportingContent = { Text(item.lastError ?: "等待同步") },
+                                headlineContent = { Text(label) },
+                                supportingContent = {
+                                    Text("${item.command} · ${item.readableContent().take(80)}", maxLines = 3)
+                                },
                                 trailingContent = {
                                     ActionMenu(
                                         "待提交操作",
-                                        listOf(
-                                            RowAction("立即重试") { viewModel.retryOutboxItem(item) },
-                                            RowAction("丢弃操作", destructive = true) { discard = item },
-                                        ),
+                                        buildList {
+                                            add(RowAction("查看或处理") { reviewing = item })
+                                            if (!conflict) add(RowAction("立即重试") { viewModel.retryOutboxItem(item) })
+                                            add(RowAction("丢弃操作", destructive = true) { discard = item })
+                                        },
                                     )
                                 },
+                                modifier = Modifier.clickable { reviewing = item },
                                 colors = transparentListItemColors(),
                             )
                         }
@@ -463,34 +469,46 @@ fun SettingsScreen(
     }
 
     discard?.let { item ->
-    AlertDialog(
-        onDismissRequest = { discard = null },
-        title = { Text("丢弃离线待提交操作？") },
-        text = { Text("该操作将从离线队列彻底移除，可能造成多端数据不一致。确定丢弃？") },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    viewModel.discardOutboxItem(item)
-                    discard = null
-                }
-            ) {
-                Text("丢弃", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = { TextButton(onClick = { discard = null }) { Text("取消") } },
-    )
-    }
-
-    val conflictToResolve = selectedConflict
-    if (conflictToResolve != null) {
-        com.devtodo.app.ui.components.ConflictResolutionDialog(
-            conflict = conflictToResolve,
-            onDismiss = { selectedConflict = null },
-            onResolve = { strategy, mergedJson ->
-                viewModel.resolveConflict(conflictToResolve, strategy, mergedJson) { success ->
-                    if (success) selectedConflict = null
+        var affected by remember(item) { mutableStateOf<List<OutboxEntity>?>(null) }
+        var errorMessage by remember(item) { mutableStateOf<String?>(null) }
+        LaunchedEffect(item) {
+            try {
+                affected = viewModel.discardPreview(item)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled
+            } catch (_: Exception) { errorMessage = "队列已变化，请重新查看" }
+        }
+        AlertDialog(
+            onDismissRequest = { discard = null },
+            title = { Text("确认放弃这些本地修改？") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("联网核对后将按中枢版本恢复。下列操作及关联修改会从本机移除，已上传的内容不会撤回。")
+                    if (affected == null) Text(errorMessage ?: "正在核对影响范围…")
+                    affected.orEmpty().forEach {
+                        Text("• ${it.command}　${it.readableContent().take(100)}", Modifier.padding(top = 8.dp))
+                    }
                 }
             },
+            confirmButton = {
+                TextButton(
+                    enabled = !affected.isNullOrEmpty(),
+                    onClick = {
+                        affected?.let { viewModel.discardOutboxItem(item, it) }
+                        discard = null
+                    },
+                ) { Text("放弃 ${affected?.size ?: 0} 项", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { discard = null }) { Text("取消") } },
+        )
+    }
+
+    reviewing?.let { item ->
+        com.devtodo.app.ui.components.ConflictResolutionDialog(
+            item = item,
+            conflict = conflicts.firstOrNull { it.mutationId == item.mutationId },
+            viewModel = viewModel,
+            onDismiss = { reviewing = null },
+            onDiscard = { reviewing = null; discard = item },
         )
     }
 }
@@ -810,13 +828,13 @@ private fun transparentListItemColors() =
 
 private fun syncStateLabel(state: SyncState): String =
     when (state) {
-        SyncState.IDLE -> "就绪（已与云端同步）"
+        SyncState.IDLE -> "空闲 · 核验时间和上传进度见上方"
         SyncState.SYNCING -> "正在与中枢双向同步…"
         SyncState.OFFLINE -> "离线（本地优先工作）"
         SyncState.ERROR -> "同步出错，可手动重试"
         SyncState.AUTH_REQUIRED -> "会话已过期，请重新登录"
         SyncState.SERVER_UNAVAILABLE -> "中枢服务无法连接"
-        SyncState.INCOMPATIBLE -> "服务协议版本不兼容"
+        SyncState.INCOMPATIBLE -> "已暂停同步，请核对中枢与版本"
     }
 
 private fun serverSummary(origin: String): String =

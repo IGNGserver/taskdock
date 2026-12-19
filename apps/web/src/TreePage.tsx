@@ -44,6 +44,7 @@ import {
 import { recordLastFolderId } from './folder-preference.js';
 import { blockedDirectoryTargets } from './directory-paths.js';
 import { FolderPicker } from './components/folder-picker.js';
+import { PageFreshness } from './components/sync-notice.js';
 import { TaskHoverPreviewRow, type TaskHoverAnchorProps } from './components/task-hover-preview.js';
 
 /** Stable identity for a directory row, whichever kind it holds. */
@@ -64,12 +65,6 @@ type FolderDeletePreview = {
 function itemRecord(item: TreeItemDto) {
   return item.kind === 'FOLDER' ? item.folder : item.task;
 }
-function itemStatus(item: TreeItemDto): TaskStatus {
-  return item.kind === 'FOLDER' ? (item.folder.status ?? item.aggregate.status) : item.task.status;
-}
-function statusLabel(status: TaskStatus): string {
-  return status === 'IN_PROGRESS' ? '进行中' : status === 'DONE' ? '已完成' : '待开始';
-}
 function errorMessage(cause: unknown, fallback: string) {
   return cause instanceof Error ? cause.message : fallback;
 }
@@ -89,7 +84,6 @@ function TreeRowActions({
   onMove,
   onOpenMove,
   onRename,
-  onChangeFolderStatus,
   onDeleteFolder,
   onDeleteTask,
 }: {
@@ -99,10 +93,6 @@ function TreeRowActions({
   onMove: (item: TreeItemDto, direction: 'up' | 'down') => void;
   onOpenMove: (item: TreeItemDto) => void;
   onRename: (item: TreeItemDto) => void;
-  onChangeFolderStatus?: (
-    item: Extract<TreeItemDto, { kind: 'FOLDER' }>,
-    status: TaskStatus,
-  ) => void;
   onDeleteFolder: (item: Extract<TreeItemDto, { kind: 'FOLDER' }>) => void;
   onDeleteTask: (item: Extract<TreeItemDto, { kind: 'TASK' }>) => void;
 }) {
@@ -111,39 +101,16 @@ function TreeRowActions({
   const containerRef = useDismissibleMenu(open, () => setOpen(false));
   const title = item.kind === 'FOLDER' ? item.folder.title : item.task.title;
   const isFolder = item.kind === 'FOLDER';
-  const currentStatus = itemStatus(item);
   const options: MenuOption[] = [
-    ...(isFolder && onChangeFolderStatus
-      ? ([
-          {
-            id: 'status-todo',
-            label: '设为待开始',
-            hint: currentStatus === 'TODO' ? '当前' : undefined,
-            disabled: currentStatus === 'TODO',
-          },
-          {
-            id: 'status-in-progress',
-            label: '设为进行中',
-            hint: currentStatus === 'IN_PROGRESS' ? '当前' : undefined,
-            disabled: currentStatus === 'IN_PROGRESS',
-          },
-          {
-            id: 'status-done',
-            label: '设为已完成',
-            hint: currentStatus === 'DONE' ? '当前' : undefined,
-            disabled: currentStatus === 'DONE',
-          },
-        ] satisfies MenuOption[])
-      : []),
     {
       id: 'move-up',
-      label: '同状态上移',
+      label: isFolder ? '上移' : '同状态上移',
       hint: '↑',
       disabled: index === 0,
     },
     {
       id: 'move-down',
-      label: '同状态下移',
+      label: isFolder ? '下移' : '同状态下移',
       hint: '↓',
       disabled: index === groupLength - 1,
     },
@@ -154,11 +121,6 @@ function TreeRowActions({
 
   const select = (id: string) => {
     setOpen(false);
-    if (isFolder && onChangeFolderStatus) {
-      if (id === 'status-todo') onChangeFolderStatus(item, 'TODO');
-      if (id === 'status-in-progress') onChangeFolderStatus(item, 'IN_PROGRESS');
-      if (id === 'status-done') onChangeFolderStatus(item, 'DONE');
-    }
     if (id === 'move-up') onMove(item, 'up');
     if (id === 'move-down') onMove(item, 'down');
     if (id === 'rename') onRename(item);
@@ -263,11 +225,9 @@ export function TreePage() {
    * immediately.
    */
   const [statusOverrides, setStatusOverrides] = useState<Record<string, TreeTaskDto>>({});
-  const [folderStatusOverrides, setFolderStatusOverrides] = useState<Record<string, FolderDto>>({});
   const [groupPins, setGroupPins] = useState<Record<string, TaskStatus>>({});
   const [orderLock, setOrderLock] = useState<string[] | null>(null);
   const pinnedTasks = useRef(new Map<string, TreeTaskDto>());
-  const pinnedFolders = useRef(new Map<string, Extract<TreeItemDto, { kind: 'FOLDER' }>>());
   const loadedFolder = useRef<string | null | undefined>(undefined);
   const loadSequence = useRef(0);
 
@@ -285,7 +245,6 @@ export function TreePage() {
       setCursorExpired(false);
       if (entering) {
         pinnedTasks.current.clear();
-        pinnedFolders.current.clear();
         pagesLoaded.current = 1;
         setItems([]);
         setPath([]);
@@ -323,13 +282,22 @@ export function TreePage() {
           signal: controller.signal,
         });
         const rows = [...children.items];
+        const seen = new Set(rows.map(treeItemId));
+        const visited = new Set<string>();
+        let cached = !!children.cached;
         let count = 1;
         while (count < targetPages && children.nextCursor) {
+          if (visited.has(children.nextCursor)) throw new Error('目录分页没有前进，请重新加载');
+          visited.add(children.nextCursor);
           children = await requestV2<DirectoryPage>(
             `/tree/children${query}&limit=100&cursor=${encodeURIComponent(children.nextCursor)}`,
             { signal: controller.signal },
           );
-          rows.push(...children.items);
+          cached ||= !!children.cached;
+          for (const item of children.items) {
+            if (!seen.has(treeItemId(item))) rows.push(item);
+            seen.add(treeItemId(item));
+          }
           count++;
         }
         // A status edit can move a pinned row beyond the loaded page boundary.
@@ -349,32 +317,12 @@ export function TreePage() {
               if (!(cause instanceof ApiError && cause.status === 404)) throw cause;
             }
           }
-          for (const [id, pinnedFolder] of pinnedFolders.current.entries()) {
-            if (present.has(id)) continue;
-            try {
-              const folderDetail = await requestV2<FolderDto>(`/folders/${id}`, {
-                signal: controller.signal,
-              });
-              if (folderDetail.parentFolderId === folderId && !folderDetail.deletedAt) {
-                rows.push({
-                  kind: 'FOLDER',
-                  folder: folderDetail,
-                  aggregate: {
-                    ...pinnedFolder.aggregate,
-                    status: folderDetail.status ?? pinnedFolder.aggregate.status,
-                  },
-                });
-              }
-            } catch (cause) {
-              if (!(cause instanceof ApiError && cause.status === 404)) throw cause;
-            }
-          }
         }
         if (sequence !== loadSequence.current) return;
         loadedFolder.current = folderId;
         setItems(rows);
         setNextCursor(children.nextCursor ?? null);
-        setCachedPage(children.cached === true);
+        setCachedPage(cached);
         pagesLoaded.current = count;
         // A fresh read clears overrides only when the server catch up to or exceeds local versions.
         setStatusOverrides((current) => {
@@ -384,18 +332,6 @@ export function TreePage() {
               const override = current[row.task.id];
               if (override && override.version > row.task.version) {
                 next[row.task.id] = override;
-              }
-            }
-          }
-          return next;
-        });
-        setFolderStatusOverrides((current) => {
-          const next: Record<string, FolderDto> = {};
-          for (const row of rows) {
-            if (row.kind === 'FOLDER') {
-              const override = current[row.folder.id];
-              if (override && override.version > row.folder.version) {
-                next[row.folder.id] = override;
               }
             }
           }
@@ -419,7 +355,6 @@ export function TreePage() {
           });
         } else {
           pinnedTasks.current.clear();
-          pinnedFolders.current.clear();
           setGroupPins({});
           setOrderLock(null);
         }
@@ -456,6 +391,8 @@ export function TreePage() {
         { signal: readController.current?.signal },
       );
       if (sequence !== loadSequence.current) return;
+      if (page.nextCursor === nextCursor)
+        throw new ApiError('SYNC_CURSOR_EXPIRED', '目录分页没有前进，请重新加载', null, 410);
       setItems((current) => {
         const seen = new Set(current.map(treeItemId));
         return [...current, ...page.items.filter((item) => !seen.has(treeItemId(item)))];
@@ -543,24 +480,11 @@ export function TreePage() {
     (task: TreeTaskDto): TreeTaskDto => statusOverrides[task.id] ?? task,
     [statusOverrides],
   );
-  const displayFolder = useCallback(
-    (folder: FolderDto): FolderDto => folderStatusOverrides[folder.id] ?? folder,
-    [folderStatusOverrides],
-  );
 
   const latestItem = useCallback(
     (item: TreeItemDto): TreeItemDto =>
-      item.kind === 'TASK'
-        ? { ...item, task: displayTask(item.task) }
-        : {
-            ...item,
-            folder: displayFolder(item.folder),
-            aggregate: {
-              ...item.aggregate,
-              status: displayFolder(item.folder).status ?? item.aggregate.status,
-            },
-          },
-    [displayTask, displayFolder],
+      item.kind === 'TASK' ? { ...item, task: displayTask(item.task) } : item,
+    [displayTask],
   );
 
   const handleTreeMutationError = useCallback(
@@ -586,10 +510,8 @@ export function TreePage() {
    * it was loaded with, so it only changes group on the next visit.
    */
   const groupingStatus = useCallback(
-    (item: TreeItemDto) =>
-      item.kind === 'FOLDER'
-        ? (groupPins[item.folder.id] ?? item.folder.status ?? item.aggregate.status)
-        : (groupPins[item.task.id] ?? item.task.status),
+    (item: TreeItemDto): TaskStatus | undefined =>
+      item.kind === 'TASK' ? (groupPins[item.task.id] ?? item.task.status) : undefined,
     [groupPins],
   );
 
@@ -610,15 +532,23 @@ export function TreePage() {
   }, [items, orderLock]);
 
   const groups = useMemo(
-    () =>
-      [
+    () => [
+      {
+        key: 'FOLDERS',
+        label: '文件夹',
+        items: orderedItems.filter((item) => item.kind === 'FOLDER'),
+      },
+      ...[
         { key: 'IN_PROGRESS', label: '进行中' },
         { key: 'TODO', label: '待开始' },
         { key: 'DONE', label: '已完成' },
       ].map((group) => ({
         ...group,
-        items: orderedItems.filter((item) => groupingStatus(item) === group.key),
+        items: orderedItems.filter(
+          (item) => item.kind === 'TASK' && groupingStatus(item) === group.key,
+        ),
       })),
+    ],
     [orderedItems, groupingStatus],
   );
   const matchesFilter = (item: TreeItemDto) => {
@@ -657,12 +587,16 @@ export function TreePage() {
     );
   }, [items]);
   const statusPosition = (item: TreeItemDto) => {
-    const status = groupingStatus(item);
-    const group = groups.find((candidate) => candidate.key === status);
     const id = treeItemId(item);
+    if (item.kind === 'FOLDER') {
+      const folderGroup = groups.find((candidate) => candidate.key === 'FOLDERS');
+      const index = folderGroup?.items.findIndex((candidate) => treeItemId(candidate) === id) ?? 0;
+      return { index, length: folderGroup?.items.length ?? 1 };
+    }
+    const group = groups.find((candidate) => candidate.key === groupingStatus(item));
     const index =
       group?.items.findIndex(
-        (candidate) => candidate.kind === item.kind && treeItemId(candidate) === id,
+        (candidate) => candidate.kind === 'TASK' && treeItemId(candidate) === id,
       ) ?? 0;
     return { index, length: group?.items.length ?? 1 };
   };
@@ -786,47 +720,6 @@ export function TreePage() {
       handleTreeMutationError(cause, '更新任务状态失败，请重试');
     }
   };
-  const changeFolderStatus = async (
-    item: Extract<TreeItemDto, { kind: 'FOLDER' }>,
-    status: TaskStatus,
-  ) => {
-    setError('');
-    const current = displayFolder(item.folder);
-    const currentStatus = current.status ?? item.aggregate.status;
-    if (currentStatus === status) return;
-    setOrderLock((lock) => lock ?? items.map(treeItemId));
-    try {
-      const response = (await mutationV2('PATCH', `/folders/${item.folder.id}`, {
-        status,
-        baseVersion: current.version,
-      })) as Partial<FolderDto> | null;
-      const updatedFolder: FolderDto = {
-        ...current,
-        ...response,
-        id: item.folder.id,
-        status: response?.status ?? status,
-        version: response?.version ?? current.version + 1,
-      };
-      pinnedFolders.current.set(item.folder.id, {
-        kind: 'FOLDER',
-        folder: updatedFolder,
-        aggregate: {
-          ...item.aggregate,
-          status: updatedFolder.status ?? status,
-        },
-      });
-      setFolderStatusOverrides((overrides) => ({
-        ...overrides,
-        [item.folder.id]: updatedFolder,
-      }));
-      setGroupPins((pins) =>
-        item.folder.id in pins ? pins : { ...pins, [item.folder.id]: currentStatus },
-      );
-      window.dispatchEvent(new Event('devtodo:data-changed'));
-    } catch (cause) {
-      handleTreeMutationError(cause, '更新文件夹状态失败，请重试');
-    }
-  };
   const deleteFolder = async (item: Extract<TreeItemDto, { kind: 'FOLDER' }>) => {
     try {
       const preview = await requestV2<{
@@ -887,9 +780,14 @@ export function TreePage() {
   };
   const moveWithinStatus = async (item: TreeItemDto, direction: 'up' | 'down') => {
     const latest = latestItem(item);
-    const status = itemStatus(latest);
+    const status = latest.kind === 'TASK' ? latest.task.status : undefined;
     const latestItems = items.map(latestItem);
-    const group = latestItems.filter((candidate) => itemStatus(candidate) === status);
+    const group =
+      latest.kind === 'FOLDER'
+        ? latestItems.filter((candidate) => candidate.kind === 'FOLDER')
+        : latestItems.filter(
+            (candidate) => candidate.kind === 'TASK' && candidate.task.status === status,
+          );
     const index = group.findIndex(
       (candidate) => candidate.kind === latest.kind && treeItemId(candidate) === treeItemId(latest),
     );
@@ -900,7 +798,7 @@ export function TreePage() {
       await mutationV2('POST', '/tree/items/move', {
         item: { kind: latest.kind, id: treeItemId(latest) },
         parentFolderId: folderId,
-        expectedStatus: status,
+        ...(latest.kind === 'TASK' ? { expectedStatus: status } : {}),
         baseVersion: itemRecord(latest).version,
         ...(direction === 'up'
           ? {
@@ -925,19 +823,15 @@ export function TreePage() {
     const source = draggedItem.current;
     draggedItem.current = null;
     if (!source || treeItemId(source) === treeItemId(target)) return;
-    const latest =
-      source.kind === 'TASK'
-        ? { ...source, task: displayTask(source.task) }
-        : {
-            ...source,
-            folder: displayFolder(source.folder),
-            aggregate: {
-              ...source.aggregate,
-              status: displayFolder(source.folder).status ?? source.aggregate.status,
-            },
-          };
-    if (itemStatus(latest) !== itemStatus(target)) {
-      setError('请在相同状态的项目之间调整顺序');
+    const latest = source.kind === 'TASK' ? { ...source, task: displayTask(source.task) } : source;
+    const canDrop =
+      latest.kind === 'FOLDER'
+        ? target.kind === 'FOLDER'
+        : target.kind === 'TASK' && target.task.status === latest.task.status;
+    if (!canDrop) {
+      setError(
+        latest.kind === 'FOLDER' ? '请在文件夹之间调整顺序' : '请在相同状态的任务之间调整顺序',
+      );
       return;
     }
     const sourceIndex = items.findIndex((item) => treeItemId(item) === treeItemId(source));
@@ -946,7 +840,7 @@ export function TreePage() {
       await mutationV2('POST', '/tree/items/move', {
         item: { kind: latest.kind, id: treeItemId(latest) },
         parentFolderId: folderId,
-        expectedStatus: itemStatus(latest),
+        ...(latest.kind === 'TASK' ? { expectedStatus: latest.task.status } : {}),
         baseVersion: itemRecord(latest).version,
         ...(sourceIndex < targetIndex
           ? { after: { kind: target.kind, id: treeItemId(target) } }
@@ -965,16 +859,7 @@ export function TreePage() {
       setMoveError('');
       setMoveSession({
         items: candidates.map((item) =>
-          item.kind === 'TASK'
-            ? { ...item, task: displayTask(item.task) }
-            : {
-                ...item,
-                folder: displayFolder(item.folder),
-                aggregate: {
-                  ...item.aggregate,
-                  status: displayFolder(item.folder).status ?? item.aggregate.status,
-                },
-              },
+          item.kind === 'TASK' ? { ...item, task: displayTask(item.task) } : item,
         ),
         parentFolderId: folderId,
       });
@@ -1000,21 +885,11 @@ export function TreePage() {
             (candidate) =>
               candidate.kind === item.kind && treeItemId(candidate) === treeItemId(item),
           ) ?? item;
-        const latest =
-          fresh.kind === 'TASK'
-            ? { ...fresh, task: displayTask(fresh.task) }
-            : {
-                ...fresh,
-                folder: displayFolder(fresh.folder),
-                aggregate: {
-                  ...fresh.aggregate,
-                  status: displayFolder(fresh.folder).status ?? fresh.aggregate.status,
-                },
-              };
+        const latest = fresh.kind === 'TASK' ? { ...fresh, task: displayTask(fresh.task) } : fresh;
         const response = (await mutationV2('POST', '/tree/items/move', {
           item: { kind: latest.kind, id: treeItemId(latest) },
           parentFolderId: targetParent,
-          expectedStatus: itemStatus(latest),
+          ...(latest.kind === 'TASK' ? { expectedStatus: latest.task.status } : {}),
           baseVersion: itemRecord(latest).version,
         })) as TreeItemDto;
         moved.push(response);
@@ -1046,11 +921,12 @@ export function TreePage() {
     const messages: string[] = [];
     for (const item of moveUndo.items) {
       try {
+        const latest = item.kind === 'TASK' ? { ...item, task: displayTask(item.task) } : item;
         await mutationV2('POST', '/tree/items/move', {
-          item: { kind: item.kind, id: treeItemId(item) },
+          item: { kind: latest.kind, id: treeItemId(latest) },
           parentFolderId: moveUndo.parentFolderId,
-          expectedStatus: itemStatus(item),
-          baseVersion: itemRecord(item).version,
+          ...(latest.kind === 'TASK' ? { expectedStatus: latest.task.status } : {}),
+          baseVersion: itemRecord(latest).version,
         });
       } catch (cause) {
         failed.push(item);
@@ -1125,16 +1001,7 @@ export function TreePage() {
     <List className="m3e-list--tree-group">
       {rows.map((item) => {
         const currentItem: TreeItemDto =
-          item.kind === 'FOLDER'
-            ? {
-                ...item,
-                folder: displayFolder(item.folder),
-                aggregate: {
-                  ...item.aggregate,
-                  status: displayFolder(item.folder).status ?? item.aggregate.status,
-                },
-              }
-            : { ...item, task: displayTask(item.task) };
+          item.kind === 'FOLDER' ? item : { ...item, task: displayTask(item.task) };
         const record = itemRecord(currentItem);
         const position = statusPosition(currentItem);
         const folder = currentItem.kind === 'FOLDER';
@@ -1142,7 +1009,7 @@ export function TreePage() {
           <ListItem
             {...(anchorProps ?? {})}
             id={folder ? `folder-${record.id}` : `task-${record.id}`}
-            className={`m3e-list-item--tree-row${itemStatus(currentItem) === 'DONE' ? ' is-task-done' : ''}`}
+            className={`m3e-list-item--tree-row${currentItem.kind === 'TASK' && currentItem.task.status === 'DONE' ? ' is-task-done' : ''}`}
             leading={folder ? <Folder size={19} /> : undefined}
             leadingControl={
               <>
@@ -1168,10 +1035,9 @@ export function TreePage() {
               currentItem.kind === 'FOLDER' ? (
                 <>
                   <span className="tree-count">
-                    {statusLabel(itemStatus(currentItem))}
                     {currentItem.aggregate.totalCount
-                      ? ` · ${currentItem.aggregate.doneCount}/${currentItem.aggregate.totalCount}`
-                      : ''}
+                      ? `${currentItem.aggregate.doneCount}/${currentItem.aggregate.totalCount} 已完成`
+                      : '暂无任务'}
                   </span>
                   <ChevronRight size={16} aria-hidden="true" />
                 </>
@@ -1195,7 +1061,10 @@ export function TreePage() {
             onDragOver={(event) => {
               if (
                 draggedItem.current &&
-                itemStatus(draggedItem.current) === itemStatus(currentItem)
+                (draggedItem.current.kind === 'FOLDER'
+                  ? currentItem.kind === 'FOLDER'
+                  : currentItem.kind === 'TASK' &&
+                    currentItem.task.status === draggedItem.current.task.status)
               ) {
                 event.preventDefault();
                 event.dataTransfer.dropEffect = 'move';
@@ -1222,9 +1091,6 @@ export function TreePage() {
                 onMove={(candidate, direction) => void moveWithinStatus(candidate, direction)}
                 onOpenMove={(candidate) => void openMove([candidate])}
                 onRename={renameItem}
-                onChangeFolderStatus={(candidate, status) =>
-                  void changeFolderStatus(candidate, status)
-                }
                 onDeleteFolder={(candidate) => void deleteFolder(candidate)}
                 onDeleteTask={deleteTask}
               />
@@ -1398,9 +1264,17 @@ export function TreePage() {
           {pathError}
         </Alert>
       )}
+      {!loading && loadedFolder.current === folderId && (
+        <PageFreshness
+          path={`/tree/children?parentFolderId=${folderId ?? 'root'}&limit=100`}
+          reload={load}
+        />
+      )}
       {loading ? (
         <LoadingState label="正在加载目录" />
-      ) : loadError && loadedFolder.current !== folderId ? null : visibleGroups.length ? (
+      ) : loadError &&
+        (loadedFolder.current !== folderId ||
+          !visibleGroups.length) ? null : visibleGroups.length ? (
         visibleGroups.map((group) =>
           group.key === 'DONE' ? (
             <Disclosure
@@ -1422,6 +1296,10 @@ export function TreePage() {
             </section>
           ),
         )
+      ) : nextCursor ? (
+        <p role="status">当前页没有可显示的项目，还有其他分页。</p>
+      ) : cachedPage ? (
+        <p role="status">已缓存的分页中没有可显示的项目，请联网核对。</p>
       ) : (
         <EmptyState
           compact

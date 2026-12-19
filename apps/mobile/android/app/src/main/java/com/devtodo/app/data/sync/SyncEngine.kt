@@ -65,6 +65,22 @@ class SyncEngine(
     val directoryPages = _directoryPages.asStateFlow()
     @Volatile private var foreground = false
     @Volatile private var activePage: String? = null
+    @Volatile private var embeddedPage: String? = null
+    private class UnsupportedRead : Exception()
+    private fun visible(key: String) = activePage == null || key == activePage || key == embeddedPage
+    fun setEmbeddedTask(taskId: String?) {
+        val key = taskId?.let { "task:$it" }
+        val previous = embeddedPage
+        embeddedPage = key
+        if (previous != null && previous != key && previous != activePage) cancelPage(previous)
+        if (key != null && networkAvailable) scope.launch { readPage(key) }
+    }
+    private fun cancelPage(key: String) = synchronized(pageFlights) {
+        pageFlights.remove(key)?.cancel()
+        _pageLoads.update { pages ->
+            pages[key]?.let { pages + (key to it.copy(loading = false)) } ?: pages
+        }
+    }
     private val pageFlights = mutableMapOf<String, Deferred<SyncOutcome>>()
     private val priorityReads = Semaphore(2)
     private val flightLock = Any()
@@ -76,6 +92,34 @@ class SyncEngine(
     private var sharedCursorObserver: Job? = null
     @Volatile private var lastAppliedCursor: String? = null
     private val boundSession = authManager.sessionKey
+
+    private val capabilityLock = Mutex()
+    private var capabilityTime = 0L
+    @Volatile private var capabilities: SyncCapabilities? = null
+    private val _hubInfo = MutableStateFlow<String?>(null)
+    val hubInfo = _hubInfo.asStateFlow()
+
+    internal suspend fun ensureCompatible(force: Boolean = false): SyncCapabilities = capabilityLock.withLock {
+        ensureSession()
+        val checked = capabilities
+        if (!force && checked != null && System.nanoTime() - capabilityTime in 0 until 300_000_000_000L) {
+            return@withLock checked
+        }
+        capabilities = null
+        val result = api.syncCapabilities()
+        val info = result.getOrElse { error ->
+            if (error !is ApiClientException || error.statusCode != 404 || error.errorCode == "INVALID_RESPONSE") throw error
+            // A missing route alone does not establish legacy support.
+            SyncCapabilities(api.legacyProtocol(), preview = false, directoryPaging = false)
+        }
+        ensureSession()
+        _hubInfo.value = "客户端 ${api.installedVersion ?: "未知"} · 中枢 ${info.serverVersion ?: "版本未知"} · 协议 ${info.protocolVersion}" +
+            (if (info.pagedSnapshot) "" else " · 整包兼容模式")
+        info.validate(api.installedVersion, authManager.verifiedHubId)
+        capabilityTime = System.nanoTime()
+        capabilities = info
+        info
+    }
 
     private suspend fun ensureSession() {
         currentCoroutineContext().ensureActive()
@@ -89,7 +133,14 @@ class SyncEngine(
     }
 
     /** All callers share an engine-owned flight. Logout cancels manual refresh too. */
+    suspend fun recheckCompatibility(): SyncOutcome {
+        capabilities = null
+        _syncState.value = SyncState.IDLE
+        return triggerSync()
+    }
+
     suspend fun triggerSync(): SyncOutcome {
+        if (_syncState.value == SyncState.INCOMPATIBLE) return SyncOutcome.Failure(_lastSyncError.value ?: "需要检查中枢兼容性")
         val flight = synchronized(flightLock) {
             syncRequested++
             syncFlight?.takeIf { it.isActive } ?: scope.async {
@@ -121,6 +172,7 @@ class SyncEngine(
                         if (started) scope.launch { triggerSync() }
                     }
                 }
+                android.util.Log.d("TaskDockSync", "stage=sync passes=$passes durationMs=${(System.nanoTime()-flightStartedAt)/1_000_000} state=${_syncState.value}")
                 outcome
             }.also { syncFlight = it }
         }
@@ -192,7 +244,7 @@ class SyncEngine(
             }
         }
         if (alreadyStarted) {
-            if (networkAvailable) scope.launch { triggerSync() }
+            if (networkAvailable && synchronized(flightLock) { syncFlight?.isActive != true }) scope.launch { triggerSync() }
             return
         }
         connectWebSocket()
@@ -242,27 +294,42 @@ class SyncEngine(
     fun prioritizePage(key: String, force: Boolean = false) {
         val previousPage = activePage
         activePage = key
-        if (previousPage != null && previousPage != key) synchronized(pageFlights) {
-            pageFlights.remove(previousPage)?.cancel()
-        }
+        if (previousPage != null && previousPage != key && previousPage != embeddedPage) cancelPage(previousPage)
         if (!networkAvailable || !authManager.isLoggedIn) return
         val previous = _pageLoads.value[key]
         if (!force && previous?.error == null && previous != null &&
             System.currentTimeMillis() - previous.loadedAt in 0 until verificationIntervalMs) return
         scope.launch {
             if (activePage != key) return@launch
-            when {
-                key.startsWith("task:") -> loadTaskDetails(key.removePrefix("task:"))
-                key.startsWith("directory:") -> loadDirectoryPage(key.removePrefix("directory:").takeUnless { it == "root" })
-                key == "today" -> loadPreview(key)
-            }
-            // Preview/detail responses are partial. Reconcile deletions and
-            // relations with the global feed before claiming cache freshness.
-            triggerSync()
+            readPage(key)
+            // start() already schedules the initial catch-up. Do not add a second
+            // pass to every navigation when a recent complete feed is available.
+            if (!started || _syncState.value != SyncState.SYNCING &&
+                !isRecentlyConfirmed(authManager.ownerId?.let {
+                    db.syncMetaDao().get("confirmed:$it")?.toLongOrNull()
+                } ?: 0L, System.currentTimeMillis(), verificationIntervalMs)) triggerSync()
         }
     }
 
-    private suspend fun pageRequest(key: String, block: suspend () -> Unit): SyncOutcome {
+    private suspend fun readPage(key: String): SyncOutcome? = when {
+        key.startsWith("task:") -> loadTaskDetails(key.removePrefix("task:"))
+        key.startsWith("directory:") -> loadDirectoryPage(key.removePrefix("directory:").takeUnless { it == "root" })
+        key == "today" -> loadPreview(key)
+        else -> null
+    }
+
+    /** The indicator waits for the visible scope. The engine owns both flights. */
+    suspend fun refreshVisible(key: String?): SyncOutcome {
+        if (_syncState.value == SyncState.INCOMPATIBLE) return recheckCompatibility()
+        val global = scope.async { triggerSync() }
+        if (!networkAvailable || key == null) return global.await()
+        val local = if (key.startsWith("directory:")) {
+            refreshDirectoryPage(key.removePrefix("directory:").takeUnless { it == "root" })
+        } else readPage(key)
+        return if (local == null || _pageLoads.value[key]?.unsupported == true) global.await() else local
+    }
+
+    private suspend fun pageRequest(key: String, block: suspend () -> PageLoadState): SyncOutcome {
         val flight = synchronized(pageFlights) {
             if (pageFlights.size >= 48) {
                 pageFlights.entries.removeAll { !it.value.isActive && it.key != key && it.key != activePage }
@@ -278,11 +345,22 @@ class SyncEngine(
                     publish { it.copy(loading = false, error = message) }
                     return SyncOutcome.Failure(message)
                 }
-                if (activePage != null && activePage != key) throw CancellationException("页面已变化")
+                if (!visible(key)) throw CancellationException("页面已变化")
                 publish { it.copy(loading = true, error = null) }
                 try {
-                    withTimeout(12_000L) { priorityReads.withPermit { ensureSession(); block(); ensureSession() } }
-                    publish { PageLoadState(loadedAt = System.currentTimeMillis()) }
+                    val start = System.nanoTime()
+                    val result = withTimeout(12_000L) {
+                        priorityReads.withPermit {
+                            if (_syncState.value == SyncState.INCOMPATIBLE) throw SyncBlocked(_lastSyncError.value ?: "请检查兼容性")
+                            ensureCompatible()
+                            block().also { ensureSession() }
+                        }
+                    }
+                    publish { result.copy(loadedAt = System.currentTimeMillis()) }
+                    android.util.Log.d("TaskDockSync", "stage=page scope=${key.substringBefore(':')} durationMs=${(System.nanoTime()-start)/1_000_000} partial=${result.partial}")
+                    SyncOutcome.Success
+                } catch (_: UnsupportedRead) {
+                    publish { PageLoadState(unsupported = true) }
                     SyncOutcome.Success
                 } catch (timeout: TimeoutCancellationException) {
                     currentCoroutineContext().ensureActive()
@@ -290,7 +368,11 @@ class SyncEngine(
                 } catch (cancelled: CancellationException) { throw cancelled
                 } catch (error: Exception) {
                     ensureSession()
-                    failure(error.message ?: "页面更新失败")
+                    if (error is SyncBlocked) {
+                        _lastSyncError.value = syncFailureMessage(error)
+                        _syncState.value = SyncState.INCOMPATIBLE
+                    }
+                    failure(syncFailureMessage(error))
                 } finally {
                     publish { it.copy(loading = false) }
                 }
@@ -305,23 +387,33 @@ class SyncEngine(
             timeZone = TimeZone.getTimeZone(db.settingsDao().getSettings(owner)?.timezone ?: "Asia/Shanghai")
         }.format(Date())
         val folder = key.takeIf { it.startsWith("directory:") }?.removePrefix("directory:")?.takeUnless { it == "root" }
+        if (capabilities?.preview == false) throw UnsupportedRead()
+        val generation = db.syncMetaDao().get("reconciled:$owner")
         val response = api.syncPreview(date, folder)
         val failure = response.exceptionOrNull() as? ApiClientException
         // Older v2 Hubs have no preview route. The caller still runs the
         // authoritative global sync; absence is not a page failure forever.
-        if (failure?.statusCode == 404) return@pageRequest
+        if (failure?.statusCode == 404 && failure.errorCode != "INVALID_RESPONSE") throw UnsupportedRead()
         val preview = response.getOrThrow()
         require(!preview.complete) { "首屏响应不能作为完整快照" }
-        applyV2Changes(preview.changes, owner)
+        validateFeed(preview.changes)
+        require(preview.coverage?.localDate?.let { it == date } != false)
+        db.withTransaction {
+            ensureSession()
+            require(generation == db.syncMetaDao().get("reconciled:$owner"))
+            applyV2Changes(preview.changes, owner)
+        }
+        PageLoadState(partial = preview.coverage?.placementsHasMore != false, localDate = date)
     }
 
     suspend fun loadDirectoryPage(parent: String?, append: Boolean = false): SyncOutcome {
         watchSharedCursor()
         val key = "directory:${parent ?: "root"}"
         return pageRequest(key) {
+            if (capabilities?.directoryPaging == false) throw UnsupportedRead()
             _directoryPages.update { if (key in it) it else it + (key to DirectoryPageState()) }
             val previous = _directoryPages.value[key] ?: DirectoryPageState()
-            if (append && (!previous.initialized || previous.nextCursor == null)) return@pageRequest
+            if (append && (!previous.initialized || previous.nextCursor == null)) throw CancellationException("没有更多目录页")
             var extending = append
             val owner = authManager.ownerId ?: error("账户不可用")
             val generationKey = "reconciled:$owner"
@@ -334,6 +426,8 @@ class SyncEngine(
                 generation = db.syncMetaDao().get(generationKey)
                 result = api.directoryChildren(parent)
             }
+            if ((result.exceptionOrNull() as? ApiClientException)?.statusCode == 404 &&
+                (result.exceptionOrNull() as? ApiClientException)?.errorCode !in setOf("ENTITY_NOT_FOUND", "INVALID_RESPONSE")) throw UnsupportedRead()
             val expired = (result.exceptionOrNull() as? ApiClientException)?.category == ApiFailureCategory.CURSOR_EXPIRED
             val page = if (expired && append) {
                 // A revision change invalidates the chain, not the Room cache.
@@ -366,6 +460,7 @@ class SyncEngine(
             _directoryPages.update { pages ->
                 pages + (key to (pages[key] ?: DirectoryPageState()).merge(page, extending))
             }
+            PageLoadState(partial = page.nextCursor != null)
         }
     }
 
@@ -452,34 +547,33 @@ class SyncEngine(
         _syncState.value = SyncState.IDLE
     }
 
-    fun setNetworkAvailable(available: Boolean) {
+    fun setNetworkAvailable(available: Boolean, routeChanged: Boolean = false) {
         val socketToCancel = synchronized(socketLock) {
+            if (networkAvailable == available && !routeChanged) return
             networkAvailable = available
-            if (!available) {
-                reconnectJob?.cancel()
-                reconnectJob = null
-                val current = activeWebSocket
-                activeWebSocket = null
-                socketConnecting = false
-                current
-            } else {
-                reconnectJob?.cancel()
-                reconnectJob = null
-                reconnectAttempt = 0
-                null
-            }
-        }
-        if (!available) {
-            socketReady = false
+            capabilities = null
+            // A default route can be replaced without an intervening offline callback.
+            socketGeneration++
+            reconnectJob?.cancel()
+            reconnectJob = null
+            reconnectAttempt = 0
             socketAuthTimeout?.cancel()
-            socketToCancel?.cancel()
+            socketReady = false
+            socketConnecting = false
+            activeWebSocket.also { activeWebSocket = null }
+        }
+        socketToCancel?.cancel()
+        if (!available) {
             if (started) _syncState.value = SyncState.OFFLINE
             return
         }
         if (started) {
-            _syncState.value = SyncState.IDLE
+            if (_syncState.value == SyncState.OFFLINE) _syncState.value = SyncState.IDLE
             connectWebSocket()
-            scope.launch { triggerSync() }
+            scope.launch {
+                synchronized(flightLock) { syncFlight?.takeIf { it.isActive } }?.join()
+                if (networkAvailable) triggerSync()
+            }
         }
     }
 
@@ -506,6 +600,13 @@ class SyncEngine(
                         val element = api.json.parseToJsonElement(text).jsonObject
                         val type = element["type"]?.jsonPrimitive?.content
                         if (type == "ready") {
+                            if (element["protocolVersion"]?.jsonPrimitive?.intOrNull?.let { it != 2 } == true) {
+                                // Realtime is optional. Verify HTTP compatibility independently.
+                                capabilities = null
+                                webSocket.close(1000, "Unsupported realtime protocol")
+                                scope.launch { triggerSync() }
+                                return
+                            }
                             socketReady = true
                             socketAuthTimeout?.cancel()
                             synchronized(socketLock) { reconnectAttempt = 0 }
@@ -715,6 +816,7 @@ class SyncEngine(
             _syncState.value = SyncState.SYNCING
             _lastSyncError.value = null
             try {
+                ensureCompatible()
                 repairProtection(ownerId)
                 val cursorKey = v2SyncCursorKey(ownerId)
                 var cursor = db.syncMetaDao().get(cursorKey)
@@ -729,6 +831,8 @@ class SyncEngine(
                 // Pending rows are protected and their remote versions journalled.
                 pullRemote(ownerId)
 
+                // Confirm the remote history before consuming a rejection from a previous run.
+                reconcileRejectedMutations(ownerId)
                 val hadPending = db.outboxDao().getPendingItems(ownerId).isNotEmpty()
                 var pushFailure: Exception? = null
                 val blockedMutation = try { pushPendingV2(ownerId) }
@@ -748,8 +852,9 @@ class SyncEngine(
                 pushFailure?.let { throw it }
                 if (blockedMutation != null) {
                     _syncState.value = SyncState.ERROR
-                    _lastSyncError.value = blockedMutation
-                    SyncOutcome.Failure(blockedMutation)
+                    val message = "有未提交的操作，请在设置中检查队列"
+                    _lastSyncError.value = message
+                    SyncOutcome.Failure(message)
                 } else {
                     _syncState.value = if (networkAvailable) SyncState.IDLE else SyncState.OFFLINE
                     SyncOutcome.Success
@@ -774,7 +879,8 @@ class SyncEngine(
             } catch (error: Exception) {
                 ensureSession()
                 _syncState.value = classifyError(error)
-                val message = error.message?.takeIf { it.isNotBlank() } ?: "同步失败，请稍后重试"
+                val message = syncFailureMessage(error)
+                if (_syncState.value == SyncState.INCOMPATIBLE) capabilities = null
                 _lastSyncError.value = message
                 SyncOutcome.Failure(message)
             }
@@ -786,8 +892,10 @@ class SyncEngine(
         var cursor = db.syncMetaDao().get(cursorKey) ?: "0"
         var resynced = false
         while (true) {
+            val startedAt = System.nanoTime()
             val result = try { api.pullSyncV2(cursor, 200).getOrThrow() }
             catch (error: ApiClientException) {
+                if (error.reason == "cursor_ahead") throw SyncBlocked("中枢历史发生回退，已暂停同步。请核对备份和中枢地址")
                 if (error.category != ApiFailureCategory.CURSOR_EXPIRED || resynced) throw error
                 bootstrap(ownerId)
                 cursor = db.syncMetaDao().get(cursorKey) ?: error("缺少快照游标")
@@ -795,6 +903,8 @@ class SyncEngine(
                 continue
             }
             ensureSession()
+            requireProtocol(result.protocolVersion)
+            validateFeed(result.changes)
             require(result.cursor.matches(Regex("\\d+")) && result.cursor.toBigInteger() >= cursor.toBigInteger() &&
                 (!result.hasMore || result.cursor.toBigInteger() > cursor.toBigInteger())) { "增量游标未正确前进" }
             db.withTransaction {
@@ -803,6 +913,7 @@ class SyncEngine(
                 db.syncMetaDao().set(SyncMetaEntity(cursorKey, result.cursor))
                 if (!result.hasMore) db.syncMetaDao().set(SyncMetaEntity("confirmed:$ownerId", System.currentTimeMillis().toString()))
             }
+            android.util.Log.d("TaskDockSync", "stage=pullAndApply rows=${result.changes.size} durationMs=${(System.nanoTime()-startedAt)/1_000_000} more=${result.hasMore}")
             includeDirectoryChanges(result.changes)
             cursor = result.cursor
             if (!result.hasMore) break
@@ -812,14 +923,13 @@ class SyncEngine(
     private suspend fun bootstrap(ownerId: String) {
         val sliceStarted = System.nanoTime()
         _loadProgress.value = LoadProgress("preview")
-        val capabilities = api.syncCapabilities()
-        val unsupported = capabilities.exceptionOrNull() as? ApiClientException
-        if (unsupported?.statusCode == 404 || capabilities.getOrNull()?.pagedSnapshot == false) {
+        val support = ensureCompatible()
+        if (!support.pagedSnapshot) {
             _loadProgress.value = LoadProgress("snapshot")
             applyV2Snapshot(api.getSnapshotV2().getOrThrow(), ownerId)
             return
         }
-        require(capabilities.getOrThrow().protocolVersion == 2) { "中枢同步协议不兼容" }
+
         val key = "bootstrap:$ownerId"
         val pageKey = "$key:page"
         val format = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
@@ -832,17 +942,47 @@ class SyncEngine(
             if (manifest == null) {
                 val priorityFolder = activePage?.takeIf { it.startsWith("directory:") }
                     ?.removePrefix("directory:")?.takeUnless { it == "root" }
-                val preview = api.syncPreview(date, priorityFolder).getOrThrow()
-                require(!preview.complete) { "首屏响应不能作为完整快照" }
-                applyV2Changes(preview.changes, ownerId)
-                format.timeZone = TimeZone.getTimeZone(db.settingsDao().getSettings(ownerId)?.timezone ?: "Asia/Shanghai")
-                val correctedDate = format.format(Date())
-                if (correctedDate != date) {
-                    date = correctedDate
-                    applyV2Changes(api.syncPreview(date, priorityFolder).getOrThrow().changes, ownerId)
+                if (support.preview) {
+                    // Optional acceleration. An old v2 hub can lack preview even with paged bootstrap.
+                    suspend fun previewAt(day: String) {
+                        // The visible Today page uses this same unfiltered preview.
+                        // Join its flight rather than spending another round trip.
+                        if (activePage == "today" && priorityFolder == null) {
+                            val current = _pageLoads.value["today"]
+                            if (current?.localDate == day && current.error == null &&
+                                isRecentlyConfirmed(current.loadedAt, System.currentTimeMillis(), verificationIntervalMs)) return
+                            try {
+                                loadPreview("today")
+                            } catch (_: CancellationException) {
+                                currentCoroutineContext().ensureActive()
+                            }
+                            if (_syncState.value == SyncState.INCOMPATIBLE)
+                                throw SyncBlocked(_lastSyncError.value ?: "请检查中枢兼容性")
+                            return
+                        }
+                        val generation = db.syncMetaDao().get("reconciled:$ownerId")
+                        val result = api.syncPreview(day, priorityFolder)
+                        if ((result.exceptionOrNull() as? ApiClientException)?.statusCode == 404) return
+                        val page = result.getOrThrow()
+                        require(!page.complete && page.coverage?.localDate?.let { it == day } != false)
+                        validateFeed(page.changes)
+                        db.withTransaction {
+                            ensureSession()
+                            require(generation == db.syncMetaDao().get("reconciled:$ownerId"))
+                            applyV2Changes(page.changes, ownerId)
+                        }
+                    }
+                    previewAt(date)
+                    format.timeZone = TimeZone.getTimeZone(db.settingsDao().getSettings(ownerId)?.timezone ?: "Asia/Shanghai")
+                    val correctedDate = format.format(Date())
+                    if (correctedDate != date) {
+                        date = correctedDate
+                        previewAt(date)
+                    }
                 }
                 manifest = api.createBootstrap(date).getOrThrow()
-                require(manifest.protocolVersion == 2 && manifest.pageCount > 0 && manifest.cursor.matches(Regex("\\d+")))
+                requireProtocol(manifest.protocolVersion)
+                validateCheckpoint(manifest.cursor, db.syncMetaDao().get(v2SyncCursorKey(ownerId)), manifest.pageCount, 0)
                 db.withTransaction {
                     ensureSession()
                     db.syncJournalDao().resetBootstrap()
@@ -850,7 +990,20 @@ class SyncEngine(
                     db.syncMetaDao().set(SyncMetaEntity(pageKey, "0"))
                 }
             }
+            requireProtocol(manifest.protocolVersion)
             var page = db.syncMetaDao().get(pageKey)?.toIntOrNull() ?: 0
+            // An interrupted upgrade or a missing checkpoint must not turn
+            // incomplete membership into permission to delete unobserved rows.
+            if (page !in 0..manifest.pageCount || page != db.syncJournalDao().bootstrapPageCount()) {
+                db.withTransaction {
+                    ensureSession()
+                    db.syncJournalDao().resetBootstrap()
+                    db.syncMetaDao().set(SyncMetaEntity(pageKey, "0"))
+                }
+                page = 0
+            }
+            validateCheckpoint(manifest.cursor, db.syncMetaDao().get(v2SyncCursorKey(ownerId)), manifest.pageCount, page)
+            _loadProgress.value = LoadProgress("bootstrap", page, manifest.pageCount)
             try {
                 while (page < manifest.pageCount) {
                     // Do not start another bulk page while a visible-page read
@@ -860,15 +1013,18 @@ class SyncEngine(
                         delay(100)
                     }
                     val batch = api.bootstrapPage(manifest.snapshotId, page).getOrThrow()
+                    requireProtocol(batch.protocolVersion)
+                    validateFeed(batch.changes)
                     require(batch.snapshotId == manifest.snapshotId && batch.cursor == manifest.cursor &&
                         batch.page == page && batch.pageCount == manifest.pageCount && batch.protocolVersion == 2 &&
                         batch.nextPage == (page + 1).takeIf { it < manifest.pageCount }) { "快照页面校验失败，已保留缓存" }
-                    require(batch.changes.all { it.snapshot != null && it.operation == "upsert" &&
+                    require(batch.changes.isNotEmpty() && batch.changes.all { it.snapshot != null && it.operation == "upsert" &&
                         (it.entityType in MutationGuards.tables || it.entityType == "settings") })
                     db.withTransaction {
                         ensureSession()
                         applyV2Changes(batch.changes, ownerId)
-                        db.syncJournalDao().seen(batch.changes.map { BootstrapRowEntity(it.entityType, it.entityId) })
+                        db.syncJournalDao().seen(batch.changes.map { BootstrapRowEntity(it.entityType, it.entityId) } +
+                            BootstrapRowEntity("__page", page.toString()))
                         db.syncMetaDao().set(SyncMetaEntity(pageKey, (page + 1).toString()))
                     }
                     page++
@@ -881,10 +1037,12 @@ class SyncEngine(
                 }
                 db.withTransaction {
                     ensureSession()
+                    require(db.syncJournalDao().bootstrapPageCount() == manifest.pageCount)
                     // Never infer deletion from a partial page or preview.
                     for ((type, table) in MutationGuards.tables.filterKeys { it != "project" }) {
                         db.openHelper.writableDatabase.execSQL("DELETE FROM $table WHERE ownerId = ? AND pendingSync = 0 AND id NOT IN (SELECT entityId FROM bootstrap_rows WHERE entityType = ?)", arrayOf(ownerId, type))
                     }
+                    clearDeferredAfterCheckpoint(ownerId)
                     db.syncMetaDao().set(SyncMetaEntity(v2SyncCursorKey(ownerId), manifest.cursor))
                     db.syncMetaDao().set(SyncMetaEntity("reconciled:$ownerId", UUID.randomUUID().toString()))
                     db.syncMetaDao().set(SyncMetaEntity("protocol:$ownerId", "2"))
@@ -907,6 +1065,8 @@ class SyncEngine(
             val owner = authManager.ownerId ?: error("账户不可用")
             val generation = db.syncMetaDao().get("reconciled:$owner")
             val detail = api.taskDetails(taskId).getOrThrow()
+            require(detail.task.id == taskId && detail.note.taskId == taskId &&
+                detail.steps.all { it.taskId == taskId } && detail.placements.all { it.taskId == taskId })
             if (epoch != engineEpoch) throw CancellationException("详情请求已失效")
             fun <T> change(type: String, id: String, version: Long, value: T, serializer: kotlinx.serialization.SerializationStrategy<T>) =
                 ChangeItem("0", type, id, version, "upsert", api.json.encodeToJsonElement(serializer, value))
@@ -914,12 +1074,18 @@ class SyncEngine(
                 add(change("task", detail.task.id, detail.task.version, detail.task, TreeTaskDto.serializer()))
                 add(change("note", detail.note.id, detail.note.version, detail.note, NoteDto.serializer()))
                 detail.steps.forEach { add(change("taskStep", it.id, it.version, it, TaskStepDto.serializer())) }
+                detail.placements.forEach { add(change("placement", it.id, it.version, it, PlacementDto.serializer())) }
+                detail.workflowMemberships.forEach {
+                    require(it.taskId == taskId)
+                    add(change("workflowTaskMembership", it.id, it.version, it, WorkflowTaskMembershipDto.serializer()))
+                }
             }
             db.withTransaction {
                 ensureSession()
                 require(generation == db.syncMetaDao().get("reconciled:$owner")) { "详情读取期间快照已更新，请重试" }
                 applyV2Changes(changes, owner)
             }
+            PageLoadState()
     }
 
     fun prioritizeDirectory(folderId: String?) {
@@ -939,23 +1105,21 @@ class SyncEngine(
 
     private suspend fun reconcileRejectedMutations(ownerId: String): Boolean {
         val pending = db.outboxDao().getPendingItems(ownerId)
-        val guards = db.syncJournalDao().guards()
-        val rejected = pending.filter {
-            it.lastError?.startsWith("TERMINAL:") == true && guards.any { guard -> guard.mutationId == it.mutationId }
-        }.map { it.mutationId }.toSet()
+        val rejected = pending.filter { it.needsReconciliation() }.map { it.mutationId }.toSet()
         if (rejected.isEmpty()) return false
-        val closure = mutationClosure(pending, guards, rejected)
-        val affected = pending.filter { it.mutationId in closure }
-        // Fetch before changing guards or optimistic rows. Any network/database
-        // failure leaves the rejected intent and the remaining outbox intact.
+        // A timeout, process death or failed snapshot leaves both the original
+        // bytes and the need to reconcile durable. Retry on the next flight.
         val snapshot = api.getSnapshotV2().getOrThrow()
         db.withTransaction {
             ensureSession()
-            affected.forEach { item ->
-                if (item.lastError?.startsWith("TERMINAL:") != true) {
-                    db.outboxDao().recordAttempt(item.id, ownerId, Long.MAX_VALUE,
-                        "TERMINAL:DEPENDENCY_REJECTED: 前置操作被中枢拒绝")
-                }
+            val current = db.outboxDao().getPendingItems(ownerId)
+            val stillRejected = current.filter { it.mutationId in rejected && it.needsReconciliation() }
+                .map { it.mutationId }.toSet()
+            if (stillRejected.isEmpty()) return@withTransaction
+            val closure = mutationClosure(current, db.syncJournalDao().guards(), stillRejected)
+            current.filter { it.mutationId in closure }.forEach { item ->
+                val reason = item.lastError?.removePrefix("TERMINAL:") ?: "DEPENDENCY_REJECTED: 前置操作被中枢拒绝"
+                db.outboxDao().recordAttempt(item.id, ownerId, Long.MAX_VALUE, RECONCILED + reason)
                 markEntitySynced(ownerId, item)
             }
             applyV2Snapshot(snapshot, ownerId)
@@ -963,32 +1127,48 @@ class SyncEngine(
         return true
     }
 
-    /**
-     * Drops a mutation and its dependants only after a complete authoritative
-     * snapshot has been obtained. A failed refresh preserves both local intent
-     * and the visible optimistic state for an explicit later retry.
-     */
-    suspend fun discardLocalMutation(item: OutboxEntity) {
-        val ownerId = authManager.ownerId ?: error("登录状态已失效，请重新登录")
-        require(item.ownerId == ownerId) { "操作不属于当前账户" }
-        val pending = db.outboxDao().getPendingItems(ownerId)
+    suspend fun readConflictVersion(item: OutboxEntity): JsonObject {
+        ensureSession()
+        require(item.ownerId == authManager.ownerId && item.command in setOf("task.update", "note.update"))
+        ensureCompatible()
+        val detail = api.taskDetails(item.entityId).getOrThrow()
+        ensureSession()
+        require(detail.task.id == item.entityId && detail.note.taskId == item.entityId &&
+            detail.task.ownerId.let { it == null || it == item.ownerId } &&
+            detail.note.ownerId.let { it == null || it == item.ownerId }) { "中枢版本与当前任务不匹配" }
+        return if (item.command == "note.update") api.json.encodeToJsonElement(detail.note).jsonObject
+            else api.json.encodeToJsonElement(detail.task).jsonObject
+    }
+
+    suspend fun discardPreview(item: OutboxEntity): List<OutboxEntity> = db.withTransaction {
+        ensureSession()
+        require(item.ownerId == authManager.ownerId) { "操作不属于当前账户" }
+        val pending = db.outboxDao().getPendingItems(item.ownerId)
+        require(item in pending) { "待提交操作已变化，请重新查看" }
         val closure = mutationClosure(pending, db.syncJournalDao().guards(), setOf(item.mutationId))
-        val affected = pending.filter { it.mutationId in closure }
+        pending.filter { it.mutationId in closure }
+    }
+
+    suspend fun discardLocalMutation(item: OutboxEntity, confirmed: List<OutboxEntity>) = PROCESS_SYNC_MUTEX.withLock {
+        require(discardPreview(item) == confirmed) { "受影响操作已变化，请重新确认" }
+        ensureCompatible()
         val snapshot = api.getSnapshotV2().getOrThrow()
         db.withTransaction {
             ensureSession()
-            affected.forEach { markEntitySynced(ownerId, it) }
-            applyV2Snapshot(snapshot, ownerId)
-            affected.forEach {
-                db.outboxDao().deleteByMutationId(it.mutationId, ownerId)
-                db.conflictDao().markResolvedByMutationId(it.mutationId, ownerId, isoFormat.format(Date()))
+            require(discardPreview(item) == confirmed) { "受影响操作已变化，请重新确认" }
+            confirmed.forEach {
+                markEntitySynced(item.ownerId, it)
+                db.outboxDao().deleteByMutationId(it.mutationId, item.ownerId)
+                db.conflictDao().markResolvedByMutationId(it.mutationId, item.ownerId, isoFormat.format(Date()))
             }
+            applyV2Snapshot(snapshot, item.ownerId)
         }
     }
 
     private fun classifyError(error: Throwable): SyncState {
         var current: Throwable? = error
         while (current != null) {
+            if (current is SyncBlocked) return SyncState.INCOMPATIBLE
             if (current is ApiClientException) {
                 return when (current.category) {
                     ApiFailureCategory.AUTH_REQUIRED -> SyncState.AUTH_REQUIRED
@@ -998,7 +1178,7 @@ class SyncEngine(
                     ApiFailureCategory.CURSOR_EXPIRED -> SyncState.ERROR
                 }
             }
-            if (current is IOException) return SyncState.OFFLINE
+            if (current is IOException) return if (networkAvailable) SyncState.SERVER_UNAVAILABLE else SyncState.OFFLINE
             current = current.cause
         }
         return SyncState.ERROR
@@ -1029,7 +1209,7 @@ class SyncEngine(
         workflows = db.workflowDao().getPendingWorkflowIds(ownerId).toSet(),
         workflowStages = db.workflowDao().getPendingStageIds(ownerId).toSet(),
         memberships = db.workflowDao().getPendingMembershipIds(ownerId).toSet(),
-        settings = db.outboxDao().getPendingItems(ownerId).any { it.command == "settings.update" && it.lastError?.startsWith("TERMINAL:") != true },
+        settings = db.outboxDao().getPendingItems(ownerId).any { it.command == "settings.update" && it.lastError?.startsWith(RECONCILED) != true },
     )
 
     /**
@@ -1083,34 +1263,44 @@ class SyncEngine(
             // A date creation may return the existing server ID. Re-read later
             // dependent batches after the acknowledged mapping was committed.
             val live = db.outboxDao().getPendingItems(ownerId).associateBy { it.mutationId }
-            val guardsByMutation = db.syncJournalDao().guards().groupBy { it.mutationId }
-            val blockedTargets = live.values.filter { it.lastError?.startsWith("CONFLICT:") == true }
-                .flatMap { guardsByMutation[it.mutationId].orEmpty() }.map { it.entityType to it.entityId }.toSet()
+            val blocked = live.values.filter { it.blocksDependants() }
+                .map { it.mutationId }.toSet()
+            val blockedIds = if (blocked.isEmpty()) emptySet() else mutationClosure(
+                live.values.toList(), db.syncJournalDao().guards(), blocked)
             val refreshed = batch.mapNotNull { converted ->
                 live[converted.source.mutationId]?.let { item ->
-                    if (guardsByMutation[item.mutationId].orEmpty().any { (it.entityType to it.entityId) in blockedTargets }) {
-                        blockedMessage = blockedMessage ?: "有同步冲突，依赖操作已保留等待处理"
+                    if (item.mutationId in blockedIds || item.lastError?.startsWith("TERMINAL:") == true) {
+                        blockedMessage = blockedMessage ?: "前置操作待处理，已保留后续修改"
                         null
-                    } else convertV1Outbox(item, null)
+                    } else if (item == converted.source) converted else convertV1Outbox(item, null)
                 }
             }
             if (refreshed.isEmpty()) continue
-            val push = api.pushSyncV2(refreshed.map { it.mutation }).getOrThrow()
+            val pushStarted = System.nanoTime()
+            val push = api.pushSyncV2(refreshed.map { it.mutation }, refreshed.first().source.clientId).getOrThrow()
+            requireProtocol(push.protocolVersion)
+            ensureSession()
+            android.util.Log.d("TaskDockSync", "stage=push mutations=${refreshed.size} durationMs=${(System.nanoTime() - pushStarted) / 1_000_000}")
             require(push.results.map { it.mutationId }.toSet() == refreshed.map { it.mutation.mutationId }.toSet() &&
                 push.results.size == refreshed.size && push.results.all { it.status in setOf("applied", "conflict", "rejected") }) { "上传结果不完整，离线队列已保留" }
+            val submitted = refreshed.associate { it.mutation.mutationId to it.source }
+            push.results.filter { it.status == "applied" }.forEach {
+                validateAcknowledgement(submitted.getValue(it.mutationId), it.result)
+            }
             for (result in push.results) {
-                val original = refreshed.firstOrNull { it.mutation.mutationId == result.mutationId }?.source
-                    ?: continue
+                val original = submitted.getValue(result.mutationId)
                 when (result.status) {
                     "applied" -> {
                         db.withTransaction {
                             ensureSession()
                             reconcileReturnedIds(ownerId, original, result.result)
                             db.outboxDao().deleteByMutationId(result.mutationId, ownerId)
+                            db.conflictDao().markResolvedByMutationId(result.mutationId, ownerId, isoFormat.format(Date()))
                             // The optimistic row is now authoritative on the server,
                             // so drop its pending flag before the next pull.
                             markEntitySynced(ownerId, original)
-                            applyReturnedResult(ownerId, original.command, result.result)
+                            // A replayed legacy receipt can describe a folder deleted since the first upload.
+                            if (!original.isRetiredFolderStatus()) applyReturnedResult(ownerId, original.command, result.result)
                         }
                     }
                     "conflict" -> {
@@ -1119,6 +1309,7 @@ class SyncEngine(
                         db.withTransaction {
                             ensureSession()
                             db.outboxDao().recordAttempt(original.id, ownerId, Long.MAX_VALUE, message)
+                            db.conflictDao().markResolvedByMutationId(original.mutationId, ownerId, isoFormat.format(Date()))
                             db.conflictDao().insert(
                                 ConflictEntity(
                                     mutationId = original.mutationId,
@@ -1155,7 +1346,8 @@ class SyncEngine(
         val batches = mutableListOf<List<ConvertedOutbox>>()
         var current = mutableListOf<ConvertedOutbox>()
         val guards = db.syncJournalDao().guards().groupBy { it.mutationId }
-        fun targets(item: ConvertedOutbox) = guards[item.source.mutationId].orEmpty().map { it.entityType to it.entityId }.toSet()
+        val writes = items.associate { it.source.mutationId to writeTargets(it.source, guards[it.source.mutationId].orEmpty()) }
+        fun targets(item: ConvertedOutbox) = writes.getValue(item.source.mutationId)
         for (item in items) {
             if (item.source.command in setOf("timePoint.date.create", "placement.create", "placement.copy", "placement.move")) {
                 if (current.isNotEmpty()) batches += current
@@ -1164,9 +1356,11 @@ class SyncEngine(
                 continue
             }
             val candidate = current + item
+            val dependencies = targets(item) + references(item.source)
             if (current.isNotEmpty() &&
-                (candidate.size > MAX_PUSH_MUTATIONS || encodedPushSize(candidate) > TARGET_PUSH_BYTES ||
-                    current.any { previous -> targets(previous).any { it in targets(item) } })
+                (current.first().source.clientId != item.source.clientId ||
+                    candidate.size > MAX_PUSH_MUTATIONS || encodedPushSize(candidate) > TARGET_PUSH_BYTES ||
+                    current.any { previous -> targets(previous).any { it in dependencies } })
             ) {
                 batches += current
                 current = mutableListOf(item)
@@ -1181,7 +1375,7 @@ class SyncEngine(
     private fun encodedPushSize(batch: List<ConvertedOutbox>): Int =
         api.json.encodeToString(
             V2PushRequest(
-                clientId = authManager.clientId,
+                clientId = batch.first().source.clientId,
                 mutations = batch.map { it.mutation },
             ),
         ).toByteArray(Charsets.UTF_8).size
@@ -1217,8 +1411,15 @@ class SyncEngine(
                     payload.filterKeys { it == "title" || it == "status" })
             }
             "task.archive", "task.restore", "task.duplicate", "task.delete" -> Mutation(item.mutationId, item.command, item.entityId, item.baseVersion, item.occurredAt, payload)
-            "note.update" -> Mutation(item.mutationId, "note.update", item.entityId, item.baseVersion, item.occurredAt,
-                mapOf("taskId" to JsonPrimitive(item.entityId), "contentMarkdown" to (payload["contentMarkdown"] ?: JsonPrimitive(""))))
+            "note.update" -> {
+                // Absence in an older outbox is not an explicit request to erase a note.
+                val content = (payload["contentMarkdown"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: return markUpgradeRequired(item)
+                if (item.baseVersion == null || (payload.containsKey("taskId") &&
+                    payload["taskId"] != JsonPrimitive(item.entityId))) return markUpgradeRequired(item)
+                Mutation(item.mutationId, "note.update", item.entityId, item.baseVersion, item.occurredAt,
+                    mapOf("taskId" to JsonPrimitive(item.entityId), "contentMarkdown" to content))
+            }
             "timePoint.date.create", "timePoint.event.create", "timePoint.update",
             "timePoint.reach", "timePoint.unreach", "timePoint.archive", "timePoint.restore", "timePoint.delete",
             "timePoint.reorder",
@@ -1245,25 +1446,58 @@ class SyncEngine(
         return null
     }
 
+    // Called inside the checkpoint transaction. Paging has already recorded
+    // each seen id. With a full response we record only protected rows below.
+    private suspend fun clearDeferredAfterCheckpoint(ownerId: String) {
+        ensureSession()
+        require(ownerId == authManager.ownerId)
+        db.openHelper.writableDatabase.execSQL("""
+            DELETE FROM remote_changes WHERE
+              NOT EXISTS (SELECT 1 FROM sync_guards g WHERE g.entityType = remote_changes.entityType AND g.entityId = remote_changes.entityId)
+              OR NOT EXISTS (SELECT 1 FROM bootstrap_rows b WHERE b.entityType = remote_changes.entityType AND b.entityId = remote_changes.entityId)
+        """.trimIndent())
+    }
+
     private suspend fun applyV2Snapshot(snapshot: V2SnapshotResult, ownerId: String) {
         val now = isoFormat.format(Date())
         db.withTransaction {
                 ensureSession()
                 val pending = pendingEntityIds(ownerId)
-                // Persist protected rows from full snapshots too. Advancing C
-                // must not lose the authority we deliberately did not apply.
-                val encoded = api.json.encodeToJsonElement(snapshot).jsonObject
-                for ((collection, type) in mapOf("folders" to "folder", "tasks" to "task", "notes" to "note",
-                    "taskSteps" to "taskStep", "timePoints" to "timePoint", "placements" to "placement",
-                    "workflows" to "workflow", "workflowStages" to "workflowStage",
-                    "workflowTaskMemberships" to "workflowTaskMembership")) {
-                    val incoming = encoded[collection]?.jsonArray.orEmpty().map { row ->
-                        val obj = row.jsonObject
-                        ChangeItem(snapshot.cursor, type, obj.getValue("id").jsonPrimitive.content,
-                            obj.getValue("version").jsonPrimitive.long, "upsert", row)
-                    }
-                    applyV2Changes(incoming, ownerId)
+                val cursor = db.syncMetaDao().get(v2SyncCursorKey(ownerId))
+                requireProtocol(snapshot.protocolVersion)
+                validateCheckpoint(snapshot.cursor, cursor, 1, 0)
+                require(snapshot.settings?.ownerId == ownerId && snapshot.archiveOperations.all {
+                    it.ownerId == null || it.ownerId == ownerId
+                }) { "快照账户不匹配" }
+
+                // No second JSON copy of the entire account. Validate ownership
+                // before deleting anything, serialize only the protected rows.
+                val protectedRows = mutableListOf<ChangeItem>()
+                fun checkRow(type: String, id: String, owner: String?, version: Long, ids: Set<String>, encode: () -> JsonElement) {
+                    require(owner == null || owner == ownerId) { "快照账户不匹配" }
+                    if (id in ids) protectedRows += ChangeItem(snapshot.cursor, type, id, version, "upsert", encode())
                 }
+                snapshot.folders.forEach { checkRow("folder", it.id, it.ownerId, it.version, pending.folders) { api.json.encodeToJsonElement(it) } }
+                snapshot.tasks.forEach { checkRow("task", it.id, it.ownerId, it.version, pending.tasks) { api.json.encodeToJsonElement(it) } }
+                snapshot.notes.forEach { checkRow("note", it.id, it.ownerId, it.version, pending.notes) { api.json.encodeToJsonElement(it) } }
+                snapshot.taskSteps.forEach { checkRow("taskStep", it.id, it.ownerId, it.version, pending.taskSteps) { api.json.encodeToJsonElement(it) } }
+                snapshot.timePoints.forEach { checkRow("timePoint", it.id, it.ownerId, it.version, pending.timePoints) { api.json.encodeToJsonElement(it) } }
+                snapshot.placements.forEach { checkRow("placement", it.id, it.ownerId, it.version, pending.placements) { api.json.encodeToJsonElement(it) } }
+                snapshot.workflows.forEach { checkRow("workflow", it.id, it.ownerId, it.version, pending.workflows) { api.json.encodeToJsonElement(it) } }
+                snapshot.workflowStages.forEach { checkRow("workflowStage", it.id, it.ownerId, it.version, pending.workflowStages) { api.json.encodeToJsonElement(it) } }
+                snapshot.workflowTaskMemberships.forEach { checkRow("workflowTaskMembership", it.id, it.ownerId, it.version, pending.memberships) { api.json.encodeToJsonElement(it) } }
+                snapshot.settings?.takeIf { pending.settings }?.let {
+                    protectedRows += ChangeItem(snapshot.cursor, "settings", ownerId, it.version, "upsert", api.json.encodeToJsonElement(it))
+                }
+                db.syncJournalDao().resetBootstrap()
+                if (protectedRows.isNotEmpty()) {
+                    db.syncJournalDao().seen(protectedRows.map { BootstrapRowEntity(it.entityType, it.entityId) })
+                    applyV2Changes(protectedRows, ownerId)
+                }
+                clearDeferredAfterCheckpoint(ownerId)
+                db.syncJournalDao().resetBootstrap()
+                db.syncMetaDao().remove("bootstrap:$ownerId")
+                db.syncMetaDao().remove("bootstrap:$ownerId:page")
                 // Clear non-pending entities to avoid stale local ghosts, but protect local pending outbox
                 db.folderDao().clearNonPending(ownerId)
                 db.taskDao().clearNonPending(ownerId)
@@ -1333,7 +1567,20 @@ class SyncEngine(
                 ensureSession()
                 val pending = pendingEntityIds(ownerId)
                 val deferred = db.syncJournalDao().deferred().associateBy { it.entityType to it.entityId }.toMutableMap()
+                if (changes.any { it.operation == "delete" }) {
+                    // A partial read begun before a deletion may include a row
+                    // that never existed locally, so no tombstone can guard it.
+                    db.syncMetaDao().set(SyncMetaEntity("reconciled:$ownerId", UUID.randomUUID().toString()))
+                }
                 for (change in changes) {
+                    val snapshot = change.snapshot
+                    (snapshot as? JsonObject)?.let { obj ->
+                        val returnedOwner = obj["ownerId"]?.jsonPrimitive?.contentOrNull
+                        require(returnedOwner == null || returnedOwner == ownerId) { "响应账户不匹配" }
+                        val returnedId = obj["id"]?.jsonPrimitive?.contentOrNull
+                        require(returnedId == null || returnedId == change.entityId) { "响应实体 ID 不匹配" }
+                    }
+                    require(change.operation == "delete" || snapshot is JsonObject) { "缺少变更内容" }
                     val isPending = when (change.entityType) {
                         "folder" -> change.entityId in pending.folders
                         "task" -> change.entityId in pending.tasks
@@ -1353,20 +1600,14 @@ class SyncEngine(
                     // the mutation is applied or explicitly blocked.
                     if (isPending) {
                         val existing = deferred[change.entityType to change.entityId]
-                        if (existing == null || existing.version <= change.entityVersion) {
+                        if (existing == null || existing.version < change.entityVersion ||
+                            (existing.version == change.entityVersion && change.operation == "delete")) {
                             val shadow = RemoteChangeEntity(change.entityType, change.entityId,
                                 change.entityVersion, api.json.encodeToString(change))
                             db.syncJournalDao().defer(shadow)
                             deferred[change.entityType to change.entityId] = shadow
                         }
                         continue
-                    }
-                    val snapshot = change.snapshot
-                    (snapshot as? JsonObject)?.let { obj ->
-                        val returnedOwner = obj["ownerId"]?.jsonPrimitive?.contentOrNull
-                        require(returnedOwner == null || returnedOwner == ownerId) { "响应账户不匹配" }
-                        val returnedId = obj["id"]?.jsonPrimitive?.contentOrNull
-                        require(returnedId == null || returnedId == change.entityId) { "响应实体 ID 不匹配" }
                     }
                     if (snapshot == null || change.operation == "delete") {
                         when (change.entityType) {
@@ -1428,47 +1669,47 @@ class SyncEngine(
                         "folder" -> {
                             val folder = folderEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.folderDao().getById(folder.id, ownerId)
-                            if (local == null || (local.version <= folder.version && local != folder)) db.folderDao().upsert(folder)
+                            if (local == null || (local.deletedAt == null && local.version <= folder.version && local != folder)) db.folderDao().upsert(folder)
                         }
                         "task" -> {
                             val task = treeTaskEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.taskDao().getTaskByIdIncludingDeleted(task.id, ownerId)
-                            if (local == null || (local.version <= task.version && local != task)) db.taskDao().upsertTask(task)
+                            if (local == null || (local.deletedAt == null && local.version <= task.version && local != task)) db.taskDao().upsertTask(task)
                         }
                         "note" -> {
                             val note = noteEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.noteDao().getById(note.id, ownerId)
-                            if (local == null || (local.version <= note.version && local != note)) db.noteDao().upsertNote(note)
+                            if (local == null || (local.deletedAt == null && local.version <= note.version && local != note)) db.noteDao().upsertNote(note)
                         }
                         "taskStep" -> {
                             val step = stepEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.taskStepDao().getById(step.id, ownerId)
-                            if (local == null || (local.version <= step.version && local != step)) db.taskStepDao().upsert(step)
+                            if (local == null || (local.deletedAt == null && local.version <= step.version && local != step)) db.taskStepDao().upsert(step)
                         }
                         "timePoint" -> {
                             val timePoint = timePointEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.timePointDao().getTimePointByIdIncludingDeleted(timePoint.id, ownerId)
-                            if (local == null || (local.version <= timePoint.version && local != timePoint)) db.timePointDao().upsertTimePoint(timePoint)
+                            if (local == null || (local.deletedAt == null && local.version <= timePoint.version && local != timePoint)) db.timePointDao().upsertTimePoint(timePoint)
                         }
                         "placement" -> {
                             val placement = placementEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.placementDao().getById(placement.id, ownerId)
-                            if (local == null || (local.version <= placement.version && local != placement)) db.placementDao().upsertPlacement(placement)
+                            if (local == null || (local.deletedAt == null && local.version <= placement.version && local != placement)) db.placementDao().upsertPlacement(placement)
                         }
                         "workflow" -> {
                             val workflow = workflowEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.workflowDao().getWorkflowById(workflow.id, ownerId)
-                            if (local == null || (local.version <= workflow.version && local != workflow)) db.workflowDao().upsertWorkflow(workflow)
+                            if (local == null || (local.deletedAt == null && local.version <= workflow.version && local != workflow)) db.workflowDao().upsertWorkflow(workflow)
                         }
                         "workflowStage" -> {
                             val stage = stageEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.workflowDao().getStageById(stage.id, ownerId)
-                            if (local == null || (local.version <= stage.version && local != stage)) db.workflowDao().upsertStages(listOf(stage))
+                            if (local == null || (local.deletedAt == null && local.version <= stage.version && local != stage)) db.workflowDao().upsertStages(listOf(stage))
                         }
                         "workflowTaskMembership" -> {
                             val membership = membershipEntity(api.json.decodeFromJsonElement(snapshot), ownerId, now)
                             val local = db.workflowDao().getMembershipById(membership.id, ownerId)
-                            if (local == null || (local.version <= membership.version && local != membership)) db.workflowDao().upsertMemberships(listOf(membership))
+                            if (local == null || (local.deletedAt == null && local.version <= membership.version && local != membership)) db.workflowDao().upsertMemberships(listOf(membership))
                         }
                         "settings" -> {
                             val settings = api.json.decodeFromJsonElement<V2SettingsDto>(snapshot)
@@ -1501,43 +1742,93 @@ class SyncEngine(
     private suspend fun replayDeferred(ownerId: String) {
         db.withTransaction {
             ensureSession()
-            for (item in db.syncJournalDao().deferred()) {
+            val waiting = db.syncJournalDao().deferred()
+            if (waiting.isEmpty()) return@withTransaction
+            val ready = mutableListOf<ChangeItem>()
+            for (item in waiting) {
                 if (db.syncJournalDao().guardCount(item.entityType, item.entityId) != 0) continue
                 if (item.entityType == "settings" && db.outboxDao().getPendingItems(ownerId).any {
-                    it.command == "settings.update" && it.lastError?.startsWith("TERMINAL:") != true }) continue
-                applyV2Changes(listOf(api.json.decodeFromString<ChangeItem>(item.json)), ownerId)
+                    it.command == "settings.update" && it.lastError?.startsWith(RECONCILED) != true }) continue
+                ready += api.json.decodeFromString<ChangeItem>(item.json)
                 db.syncJournalDao().removeDeferred(item.entityType, item.entityId)
             }
+            if (ready.isNotEmpty()) applyV2Changes(ready, ownerId)
+        }
+    }
+
+    private fun validateAcknowledgement(item: OutboxEntity, result: JsonElement?) {
+        // Some v2 operations acknowledge without returning an entity. If an
+        // entity is present it must describe the mutation we actually sent.
+        val obj = result as? JsonObject ?: return
+        fun checkReference(row: JsonObject?, key: String, expected: String) {
+            val id = (row?.get(key) as? JsonPrimitive)?.contentOrNull ?: return
+            require(id == expected) { "中枢确认了其他记录，已保留离线队列" }
+        }
+        checkReference(obj, "ownerId", item.ownerId)
+        when (item.command) {
+            "task.create" -> {
+                checkReference(obj["task"] as? JsonObject, "id", item.entityId)
+                checkReference(obj["note"] as? JsonObject, "taskId", item.entityId)
+                checkReference(obj["placement"] as? JsonObject, "taskId", item.entityId)
+            }
+            "task.update", "task.delete", "task.archive", "task.restore" -> checkReference(obj, "id", item.entityId)
+            "note.update" -> checkReference(obj, "taskId", item.entityId)
         }
     }
 
     private suspend fun reconcileReturnedIds(ownerId: String, item: OutboxEntity, result: JsonElement?) {
         val obj = result as? JsonObject ?: return
-        val entity = if (item.command.startsWith("placement.")) obj["placement"] as? JsonObject ?: obj else obj
+        val capture = item.command == "task.create"
+        if (!capture && item.command !in setOf("placement.create", "placement.copy", "placement.move", "timePoint.date.create")) return
+        val payload = api.json.parseToJsonElement(item.payloadJson).jsonObject
+        val entity = when {
+            capture -> obj["point"] as? JsonObject ?: return
+            item.command.startsWith("placement.") -> obj["placement"] as? JsonObject ?: obj
+            else -> obj
+        }
         val target = entity["id"]?.jsonPrimitive?.contentOrNull ?: return
-        val source = if (item.command in setOf("placement.copy", "placement.move")) {
-            api.json.parseToJsonElement(item.payloadJson).jsonObject["targetPlacementId"]?.jsonPrimitive?.contentOrNull ?: return
-        } else item.entityId
-        if (target == source || item.command !in setOf("timePoint.date.create", "placement.create", "placement.copy", "placement.move")) return
+        val source = when {
+            capture -> payload["datePointId"]?.jsonPrimitive?.contentOrNull ?: return
+            item.command in setOf("placement.copy", "placement.move") -> payload["targetPlacementId"]?.jsonPrimitive?.contentOrNull ?: return
+            item.command in setOf("timePoint.date.create", "placement.create") -> item.entityId
+            else -> return
+        }
+        if (target == source) return
+        val type = if (capture) "timePoint" else item.command.substringBefore('.')
         fun remap(value: JsonElement, reference: Boolean = false): JsonElement = when (value) {
             is JsonObject -> JsonObject(value.mapValues { (key, child) -> remap(child, key in setOf("id", "entityId", "timePointId", "targetPlacementId", "ids")) })
             is JsonArray -> JsonArray(value.map { remap(it, reference) })
             is JsonPrimitive -> if (reference && value.isString && value.content == source) JsonPrimitive(target) else value
             else -> value
         }
-        if (item.command == "timePoint.date.create") {
+        require((entity["ownerId"] as? JsonPrimitive)?.contentOrNull.let { it == null || it == ownerId }) {
+            "中枢返回的安排不属于当前账户"
+        }
+        if (type == "timePoint") {
+            val returned = api.json.decodeFromJsonElement<TimePointDto>(entity)
+            require(returned.type == TimePointType.DATE && returned.localDate == payload["localDate"]?.jsonPrimitive?.content) {
+                "中枢返回的日期与本地安排不符"
+            }
+            // Every capture in a date batch may acknowledge the same alias.
+            // The first one remaps all placements, the remaining ones are no-ops.
+            if (capture && db.timePointDao().getTimePointByIdIncludingDeleted(source, ownerId) == null) return
             db.placementDao().remapDate(ownerId, source, target)
-            db.timePointDao().upsertTimePoint(timePointEntity(api.json.decodeFromJsonElement(entity), ownerId, isoFormat.format(Date())))
+            if (db.timePointDao().getTimePointByIdIncludingDeleted(target, ownerId) == null) {
+                db.timePointDao().upsertTimePoint(timePointEntity(returned, ownerId, isoFormat.format(Date())))
+            }
             db.openHelper.writableDatabase.execSQL("DELETE FROM time_points WHERE id = ? AND ownerId = ?", arrayOf(source, ownerId))
         } else {
             db.placementDao().upsertPlacement(placementEntity(api.json.decodeFromJsonElement(entity), ownerId, isoFormat.format(Date())))
             db.openHelper.writableDatabase.execSQL("DELETE FROM placements WHERE id = ? AND ownerId = ?", arrayOf(source, ownerId))
         }
         db.outboxDao().getPendingItems(ownerId).filter { it.id != item.id }.forEach { pending ->
-            db.outboxDao().remap(pending.id, remap(api.json.parseToJsonElement(pending.payloadJson)).toString(),
-                if (pending.entityId == source) target else pending.entityId)
+            // Preserve task.create's datePointId as sent: a lost response must
+            // replay exactly the same mutation. localDate is authoritative.
+            val updated = remap(api.json.parseToJsonElement(pending.payloadJson)).toString()
+            if (updated != pending.payloadJson || pending.entityId == source) {
+                db.outboxDao().remap(pending.id, updated, if (pending.entityId == source) target else pending.entityId)
+            }
         }
-        val type = item.command.substringBefore('.')
         db.openHelper.writableDatabase.execSQL("INSERT OR IGNORE INTO sync_guards (mutationId, entityType, entityId) SELECT mutationId, entityType, ? FROM sync_guards WHERE entityId = ? AND entityType = ?", arrayOf(target, source, type))
         db.openHelper.writableDatabase.execSQL("DELETE FROM sync_guards WHERE entityId = ? AND entityType = ?", arrayOf(source, type))
         val table = MutationGuards.tables.getValue(type)
@@ -1549,8 +1840,27 @@ class SyncEngine(
         val items = db.outboxDao().getPendingItems(ownerId)
         val tracker = MutationGuards(db, api.json)
         val tracked = db.syncJournalDao().guards().map { it.mutationId }.toSet()
-        items.filter { it.mutationId !in tracked }.forEach { tracker.track(it) }
-        items.filter { it.lastError?.startsWith("TERMINAL:") == true }.forEach { tracker.release(it) }
+        val (retired, active) = items.partition { it.isRetiredFolderStatus() }
+        active.filter { it.mutationId !in tracked && it.lastError?.startsWith(RECONCILED) != true }
+            .forEach { tracker.track(it) }
+        if (retired.isNotEmpty()) {
+            // Undo only the old UI's unconfirmed version increments, newest first.
+            // A real rename, move or delete retains its own guard and version.
+            val ids = retired.map { it.mutationId }.toSet()
+            val protectedFolders = db.syncJournalDao().guards().filter {
+                it.entityType == "folder" && it.mutationId !in ids
+            }.map { it.entityId }.toSet()
+            for (item in retired.asReversed()) {
+                val base = item.baseVersion ?: continue
+                if (item.entityId !in protectedFolders && base > 0) {
+                    db.openHelper.writableDatabase.execSQL(
+                        "UPDATE folders SET version = ? WHERE ownerId = ? AND id = ? AND pendingSync = 1 AND deletedAt IS NULL AND version = ?",
+                        arrayOf(base, ownerId, item.entityId, base + 1),
+                    )
+                }
+            }
+            retired.filter { it.mutationId in tracked }.forEach { tracker.release(it) }
+        }
         for ((type, table) in MutationGuards.tables) {
             db.openHelper.writableDatabase.execSQL("UPDATE $table SET pendingSync = 0 WHERE ownerId = ? AND pendingSync = 1 AND NOT EXISTS (SELECT 1 FROM sync_guards WHERE entityType = ? AND entityId = $table.id)", arrayOf(ownerId, type))
         }
@@ -1572,7 +1882,7 @@ class SyncEngine(
         if (primary == "tree") primary = "task"
         collect(primary, result)
         (result as? JsonObject)?.let { obj ->
-            for ((key, type) in mapOf("task" to "task", "folder" to "folder", "note" to "note", "steps" to "taskStep", "placement" to "placement", "workflow" to "workflow", "stage" to "workflowStage")) {
+            for ((key, type) in mapOf("task" to "task", "folder" to "folder", "note" to "note", "steps" to "taskStep", "point" to "timePoint", "placement" to "placement", "workflow" to "workflow", "stage" to "workflowStage")) {
                 obj[key]?.let { collect(type, it) }
             }
         }
@@ -1593,8 +1903,6 @@ class SyncEngine(
         dto.updatedAt ?: now,
         null,
         false,
-        TaskStatus.valueOf(dto.status.name),
-        dto.completedAt,
     )
     private fun treeTaskEntity(dto: TreeTaskDto, ownerId: String, now: String) = TaskEntity(dto.id, dto.ownerId ?: ownerId, null, dto.referenceId, dto.title, dto.status, TaskCategory.MISC, TaskPriority.NONE, dto.rank, dto.version, dto.archivedAt, dto.createdAt ?: now, dto.updatedAt ?: now, dto.parentFolderId, dto.completedAt, dto.archivedByOperationId, dto.deletedAt, false)
     private fun noteEntity(dto: NoteDto, ownerId: String, now: String) = NoteEntity(dto.id, dto.ownerId ?: ownerId, dto.taskId, dto.contentMarkdown, dto.version, dto.createdAt ?: now, dto.updatedAt ?: now, dto.deletedAt, false)
@@ -1816,7 +2124,10 @@ class SyncEngine(
             ?: throw IllegalStateException("登录状态已失效，请重新登录"),
         additionalEntityKeys: Set<Pair<String, String>> = emptySet(),
     ) {
-        require(authManager.ownerId == ownerId) { "当前账户已变化" }
+        require(authManager.ownerId == ownerId && boundSession == authManager.sessionKey) { "当前账户或中枢已变化" }
+        if (command in setOf("task.create", "task.update", "taskStep.create", "taskStep.update")) {
+            (payload["title"] as? String)?.let { require(it.trim().length in 1..500) { "标题需要 1 到 500 字" } }
+        }
         val jsonPayload = api.json.encodeToString(payload.mapValues { (_, value) -> jsonElement(value) })
         val item = OutboxEntity(
             mutationId = UUID.randomUUID().toString(),
@@ -1828,6 +2139,10 @@ class SyncEngine(
             occurredAt = isoFormat.format(Date()),
             payloadJson = jsonPayload
         )
+        if (command == "note.update") {
+            val converted = requireNotNull(convertV1Outbox(item, null))
+            require(encodedPushSize(listOf(converted)) <= MAX_PUSH_BYTES) { "备注超过单次提交上限，已保留编辑，请缩短后保存" }
+        }
         db.outboxDao().insert(item)
         MutationGuards(db, api.json).track(item, additionalEntityKeys)
         // Retain locally accepted rows even if an older in-flight first page

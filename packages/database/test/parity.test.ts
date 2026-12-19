@@ -78,4 +78,30 @@ describe('two-engine migration parity', () => {
     expect(baseline).not.toMatch(/(?<!`)\brank\b(?!`)\s+(BIGINT|INT)/i);
     expect(baseline).not.toMatch(/(?<!`)\bcursor\b(?!`)\s+(BIGINT|INT)/i);
   });
+
+  it('keeps legacy folder lifecycle columns with defaults and no removal migration', async () => {
+    const pgStatus = await readFile(
+      resolve(migrationsRoot, 'postgres', '0013_folder_status.sql'),
+      'utf8',
+    );
+    expect(pgStatus).toContain("ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'TODO'");
+    expect(pgStatus).toContain('ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ');
+    const mysqlBaseline = await readFile(
+      resolve(migrationsRoot, 'mysql', await baselineFile('mysql')),
+      'utf8',
+    );
+    expect(mysqlBaseline).toMatch(/status VARCHAR\(16\)[^\n]*NOT NULL DEFAULT 'TODO'/);
+    expect(mysqlBaseline).toMatch(/completed_at DATETIME\(6\) NULL/);
+    for (const engine of ['postgres', 'mysql'] as const) {
+      for (const file of await migrationFiles(engine)) {
+        const sql = await readFile(resolve(migrationsRoot, engine, file), 'utf8');
+        expect(
+          sql,
+          `${engine}/${file} must not destructively remove legacy folder lifecycle columns`,
+        ).not.toMatch(
+          /DROP\s+(?:COLUMN\s+(?:IF EXISTS\s+)?(?:status|completed_at)\b|CHECK\s+folders_status_ck)/i,
+        );
+      }
+    }
+  });
 });

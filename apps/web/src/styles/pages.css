@@ -7,6 +7,29 @@
 /* Calendar                                                                   */
 /* -------------------------------------------------------------------------- */
 
+.sync-notice,
+.page-freshness {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding-inline: 12px;
+  color: var(--m3-on-surface-variant);
+  font-size: var(--m3-type-body-small-size);
+  overflow-wrap: anywhere;
+}
+.sync-notice {
+  background: var(--m3-surface-container);
+  padding-block: 6px;
+}
+.sync-notice > span,
+.page-freshness > span {
+  flex: 1 1 144px;
+}
+.sync-notice > small {
+  flex-basis: 100%;
+}
+
 .calendar-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

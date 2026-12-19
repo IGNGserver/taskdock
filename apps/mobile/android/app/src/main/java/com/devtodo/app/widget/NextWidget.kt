@@ -147,7 +147,7 @@ private fun NextWidgetContent(context: Context, state: NextWidgetState, expanded
         if (task == null) {
             Spacer(GlanceModifier.size(10.dp))
             Text(
-                text = "没有未完成的任务",
+                text = "本机暂无待办",
                 style = TextStyle(
                     color = GlanceTheme.colors.onTertiaryContainer,
                     fontSize = 14.sp,
@@ -157,7 +157,7 @@ private fun NextWidgetContent(context: Context, state: NextWidgetState, expanded
             )
             Spacer(GlanceModifier.size(4.dp))
             Text(
-                text = "今天清空了。",
+                text = "打开应用核对中枢。",
                 style = TextStyle(
                     color = GlanceTheme.colors.onTertiaryContainer,
                     fontSize = 10.5.sp,
@@ -220,7 +220,11 @@ private fun NextWidgetContent(context: Context, state: NextWidgetState, expanded
             Box(
                 modifier = GlanceModifier.size(30.dp).clickable(
                     actionRunCallback<WidgetToggleTaskAction>(
-                        actionParametersOf(WidgetActionKeys.TASK_ID to task.id)
+                        actionParametersOf(
+                            WidgetActionKeys.TASK_ID to task.id,
+                            WidgetActionKeys.SCOPE to task.scope,
+                            WidgetActionKeys.VERSION to task.version,
+                        )
                     )
                 ),
                 contentAlignment = Alignment.Center,

@@ -15,6 +15,7 @@ import com.devtodo.app.data.sync.SyncEngine
 import com.devtodo.app.ui.screens.MainViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.*
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -82,6 +83,65 @@ class CaptureMutationTest {
         assertTrue(captureMutation.payloadJson.contains("\"datePointId\":\"${placement.timePointId}\""))
         assertTrue(captureMutation.payloadJson.contains("\"placementId\":\"${placement.id}\""))
         assertEquals(0, outbox.count { it.command == "placement.create" })
+    }
+
+    @Test fun discardPreviewDoesNotIncludeIndependentCapturesOnTheSameDate() = runBlocking {
+        assertNull(capture(null, "第一条", "2026-10-04"))
+        assertNull(capture(null, "第二条", "2026-10-04"))
+        val queued = db.outboxDao().getPendingItems(owner)
+        assertEquals(2, queued.size)
+        assertEquals(listOf(queued.first()), vm.discardPreview(queued.first()))
+        assertEquals(queued, db.outboxDao().getPendingItems(owner))
+    }
+
+    @Test fun conflictRetryKeepsPositionAndRemainsUnresolvedUntilAcknowledged() = runBlocking {
+        val first = OutboxEntity(mutationId = "before", clientId = auth.clientId, ownerId = owner,
+            command = "task.update", entityId = "capture-task", baseVersion = 2, occurredAt = now,
+            payloadJson = """{"title":"draft"}""", lastError = "CONFLICT:version", nextAttemptAt = Long.MAX_VALUE)
+        db.outboxDao().insert(first)
+        db.outboxDao().insert(first.copy(mutationId = "after", baseVersion = 3, lastError = null,
+            payloadJson = """{"title":"second edit"}""", nextAttemptAt = 0))
+        db.conflictDao().insert(ConflictEntity(mutationId = first.mutationId, ownerId = owner,
+            command = first.command, entityType = "task", entityId = first.entityId, localJson = first.payloadJson,
+            serverJson = """{"details":{"server":{"id":"capture-task","version":5,"title":"remote"}}}""",
+            createdAt = now))
+        val conflict = db.conflictDao().unresolved(first.mutationId, owner)!!
+        val compared = Json.parseToJsonElement(conflict.serverJson).jsonObject.getValue("details")
+            .jsonObject.getValue("server").jsonObject
+        val queued = CompletableDeferred<Unit>()
+        withContext(Dispatchers.Main) { vm.resolveConflict(conflict, compared, "reviewed") { queued.complete(Unit) } }
+        withTimeout(10_000) { queued.await() }
+        val items = db.outboxDao().getPendingItems(owner)
+        assertEquals(2, items.size)
+        assertEquals("after", items.last().mutationId)
+        assertNotEquals("before", items.first().mutationId)
+        assertEquals(5L, items.first().baseVersion)
+        assertTrue(items.first().payloadJson.contains("reviewed"))
+        assertNotNull(db.conflictDao().unresolved(items.first().mutationId, owner))
+    }
+
+    @Test fun captureRejectsOversizedTitlesBeforeAcknowledging() = runBlocking {
+        assertNull(capture(null, "a".repeat(500), null))
+        assertNotNull(capture(null, "a".repeat(501), null))
+        assertEquals(1, db.outboxDao().countPending(owner))
+    }
+
+    @Test fun titleOnlySaveDoesNotClearALateNoteAndStaleDraftRollsBack() = runBlocking {
+        val current = task()
+        db.taskDao().upsertTask(current)
+        val note = NoteEntity("note", owner, current.id, "远端内容", 2, now, now)
+        db.noteDao().upsertNote(note)
+        assertTrue(vm.saveTaskDetails(current, "改过的标题", null, null, auth.sessionKey).isSuccess)
+        val renamed = db.taskDao().getTaskById(current.id, owner)!!
+        assertEquals(note, db.noteDao().getNoteByTaskId(current.id, owner))
+        assertEquals(listOf("task.update"), db.outboxDao().getPendingItems(owner).map { it.command })
+        val old = note.copy(version = 1, contentMarkdown = "旧备注")
+        assertTrue(vm.saveTaskDetails(renamed, "必须回滚", "草稿", old, auth.sessionKey).isFailure)
+        assertEquals(renamed, db.taskDao().getTaskById(current.id, owner))
+        assertEquals(note, db.noteDao().getNoteByTaskId(current.id, owner))
+        assertTrue(vm.saveTaskDetails(renamed, null, "", note, auth.sessionKey).isSuccess)
+        assertEquals("", db.noteDao().getNoteByTaskId(current.id, owner)?.contentMarkdown)
+        assertEquals(listOf("task.update", "note.update"), db.outboxDao().getPendingItems(owner).map { it.command })
     }
 
     @Test fun lateCaptureFailureRollsBackTaskNoteAndOutbox() = runBlocking {

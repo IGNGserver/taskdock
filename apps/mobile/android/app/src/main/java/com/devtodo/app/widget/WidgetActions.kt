@@ -6,6 +6,8 @@ import androidx.glance.action.ActionParameters
 import androidx.glance.appwidget.action.ActionCallback
 
 object WidgetActionKeys {
+    val SCOPE = ActionParameters.Key<String>("taskdock.scope")
+    val VERSION = ActionParameters.Key<Long>("taskdock.version")
     val TASK_ID = ActionParameters.Key<String>("taskdock.taskId")
     val FOLDER_ID = ActionParameters.Key<String>("taskdock.folderId")
     val LOCAL_DATE = ActionParameters.Key<String>("taskdock.localDate")
@@ -18,7 +20,11 @@ class WidgetToggleTaskAction : ActionCallback {
         parameters: ActionParameters,
     ) {
         val taskId = parameters[WidgetActionKeys.TASK_ID] ?: return
-        runCatching { WidgetTaskCommands(context).toggleDone(taskId) }
+        val scope = parameters[WidgetActionKeys.SCOPE]
+        val version = parameters[WidgetActionKeys.VERSION]
+        if (scope != null && version != null) {
+            WidgetTaskCommands(context).toggleDone(taskId, scope, version)
+        }
         WidgetUpdater.refreshAll(context)
     }
 }

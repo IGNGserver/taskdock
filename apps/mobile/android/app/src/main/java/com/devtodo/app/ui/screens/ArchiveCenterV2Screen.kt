@@ -65,7 +65,7 @@ fun ArchiveCenterV2Screen(viewModel: MainViewModel, onBack: () -> Unit) {
             item {
                 EmptyState(
                     icon = Icons.Default.Archive,
-                    title = "暂无归档内容",
+                    title = "本机暂无归档内容",
                     description = "被归档的目录树与任务将收录在此处，支持随时一键无损恢复。",
                 )
             }

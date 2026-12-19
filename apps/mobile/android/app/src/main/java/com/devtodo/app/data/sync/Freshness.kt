@@ -11,6 +11,9 @@ data class PageLoadState(
     val loading: Boolean = false,
     val loadedAt: Long = 0,
     val error: String? = null,
+    val partial: Boolean = false,
+    val localDate: String? = null,
+    val unsupported: Boolean = false,
 )
 
 fun isRecentlyConfirmed(confirmedAt: Long, now: Long, windowMs: Long = FRESHNESS_WINDOW_MS): Boolean =

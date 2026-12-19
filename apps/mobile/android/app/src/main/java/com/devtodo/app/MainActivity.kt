@@ -118,15 +118,22 @@ class MainActivity : ComponentActivity() {
     private fun registerNetworkCallback() {
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private var activeRoute: Network? = null
+
             override fun onAvailable(network: Network) {
                 // The callback is for the system's default route. Do not wait
                 // for validation: a reachable private/public HTTP Hub may be
                 // usable before Android reports validation.
-                viewModel.onNetworkStateChanged(true)
+                val changed = activeRoute != null && activeRoute != network
+                activeRoute = network
+                viewModel.onNetworkStateChanged(true, changed)
             }
 
             override fun onLost(network: Network) {
-                viewModel.onNetworkStateChanged(hasUsableNetwork())
+                if (network != activeRoute) return
+                val available = hasUsableNetwork()
+                if (!available) activeRoute = null
+                viewModel.onNetworkStateChanged(available)
             }
         }
         networkCallback = callback

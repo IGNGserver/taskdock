@@ -291,7 +291,7 @@ export class BootstrapSnapshots {
         ownerId,
       ]);
       const folders = await sql.v2Query(
-        `SELECT *, rank::text AS rank FROM folders WHERE owner_id = $1 AND deleted_at IS NULL AND ${parent} ORDER BY folders.rank, id LIMIT 101`,
+        `SELECT id, owner_id, parent_folder_id, title, rank::text AS rank, version, created_at, updated_at, deleted_at FROM folders WHERE owner_id = $1 AND deleted_at IS NULL AND ${parent} ORDER BY folders.rank, id LIMIT 101`,
         parentValues,
       );
       const points = await sql.v2Query(
@@ -466,16 +466,19 @@ export class BootstrapSnapshots {
       // never create a full mutable projection or a full in-memory snapshot.
       for (const [, [type, table]] of Object.entries(collections)) {
         let lastId: string | undefined;
+        const take = table === 'notes' ? 50 : maxPageItems;
         while (true) {
           const rank = table === 'notes' ? '' : ', rank::text AS rank';
           const after = lastId ? ' AND id > $2::uuid' : '';
           const values = lastId ? [ownerId, lastId] : [ownerId];
           const rows = await sql.v2Query(
-            `SELECT *${rank} FROM ${table} WHERE owner_id = $1 AND deleted_at IS NULL${after} ORDER BY id LIMIT ${table === 'notes' ? 50 : maxPageItems}`,
+            `SELECT *${rank} FROM ${table} WHERE owner_id = $1 AND deleted_at IS NULL${after} ORDER BY id LIMIT ${take}`,
             values,
           );
-          if (!rows.rows.length) break;
           for (const row of rows.rows) await append(type, row);
+          // A short read inside this repeatable snapshot proves there are no
+          // more rows. Avoid an extra empty round trip per populated collection.
+          if (rows.rows.length < take) break;
           lastId = String(rows.rows.at(-1)!['id']);
         }
       }
@@ -571,7 +574,11 @@ export class BootstrapSnapshots {
     let items: BootstrapChange[] | undefined;
     if (this.tree instanceof SqlTreeStore) {
       const rows = await this.tree.sql.v2Query(
-        'SELECT s.`cursor`::text, s.expires_at, s.page_count, p.payload FROM sync_bootstrap_snapshots s JOIN sync_bootstrap_pages p ON p.snapshot_id = s.id WHERE s.id = $1 AND s.owner_id = $2 AND p.page = $3 AND s.expires_at > now()',
+        `SELECT s.\`cursor\`::text, s.expires_at, s.page_count, p.payload
+         FROM sync_bootstrap_snapshots s JOIN sync_bootstrap_pages p ON p.snapshot_id = s.id
+         LEFT JOIN v2_sync_history h ON h.owner_id = s.owner_id
+         WHERE s.id = $1 AND s.owner_id = $2 AND p.page = $3 AND s.expires_at > now()
+           AND s.\`cursor\` >= COALESCE(h.floor_seq, 0)`,
         [id, ownerId, page],
       );
       const row = rows.rows[0];

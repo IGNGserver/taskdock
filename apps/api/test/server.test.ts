@@ -126,7 +126,8 @@ describe('Fastify API', () => {
     });
     expect(response.statusCode).toBe(200);
     expect(response.headers['access-control-allow-origin']).toBe('http://localhost');
-    expect(response.json()).toEqual({ initialized: false });
+    expect(response.json()).toMatchObject({ initialized: false, supportedSyncProtocols: [2] });
+    expect(response.json()).not.toHaveProperty('hubId');
     await app.close();
   });
 

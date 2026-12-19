@@ -104,7 +104,7 @@ private fun OpenWidgetContent(context: Context, state: OpenWidgetState, expanded
                     maxLines = 1,
                 )
                 Text(
-                    text = if (state.signedIn) "共 ${state.total} 项" else "尚未登录",
+                    text = if (state.signedIn) "本机 ${state.total} 项" else "尚未登录",
                     style = TextStyle(
                         color = GlanceTheme.colors.onSurfaceVariant,
                         fontSize = 10.5.sp,
@@ -138,7 +138,7 @@ private fun OpenWidgetContent(context: Context, state: OpenWidgetState, expanded
                     horizontalAlignment = Alignment.Start,
                 ) {
                     Text(
-                        text = "没有未完成的任务",
+                        text = "本机暂无待办",
                         style = TextStyle(
                             color = GlanceTheme.colors.onSurface,
                             fontSize = 13.sp,
@@ -147,7 +147,7 @@ private fun OpenWidgetContent(context: Context, state: OpenWidgetState, expanded
                         maxLines = 1,
                     )
                     Text(
-                        text = "从一件小事开始。",
+                        text = "打开应用核对中枢。",
                         style = TextStyle(
                             color = GlanceTheme.colors.onSurfaceVariant,
                             fontSize = 10.5.sp,

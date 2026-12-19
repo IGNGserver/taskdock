@@ -638,15 +638,15 @@ async function main(): Promise<void> {
     );
     assert(rootFolderIndex >= 0, 'v2 root folder missing from the level listing');
     assert(rootTaskIndex >= 0, 'v2 root task missing from the level listing');
-    const siblingStatus = (item: (typeof rootChildren)[number]) =>
-      item.kind === 'FOLDER' ? item.aggregate.status : item.task.status;
     assert(
-      siblingStatus(rootChildren[rootFolderIndex]!) === siblingStatus(rootChildren[rootTaskIndex]!),
-      'root folder and root task unexpectedly differ in status',
+      rootChildren[rootFolderIndex]?.kind === 'FOLDER' &&
+        !('status' in rootChildren[rootFolderIndex]!.folder) &&
+        !('status' in rootChildren[rootFolderIndex]!.aggregate),
+      'folder unexpectedly exposes lifecycle status',
     );
     assert(
       rootFolderIndex < rootTaskIndex,
-      'default ordering placed a same-status Task above its sibling Folder',
+      'default ordering placed a Task above a sibling Folder',
     );
 
     const preview = v2Store.previewDelete(owner.id, v2FolderId);
@@ -780,8 +780,69 @@ async function main(): Promise<void> {
       'MCP token hash did not persist',
     );
 
+    // Only age the synthetic owner's v2 feed. Exercise the maintenance SQL on
+    // each dialect, including the empty-feed case that previously hid deletes.
+    const beforePrune = await restartStore.syncStatusV2(owner.id);
+    const untouched = await restartStore.syncStatusV2(ownerB);
+    const discardedTask = uuidv7();
+    await v2Store.applyMutationIdempotent(owner.id, clientId, {
+      mutationId: uuidv7(),
+      command: 'task.create',
+      entityId: discardedTask,
+      baseVersion: null,
+      occurredAt: new Date().toISOString(),
+      payload: { title: 'retention fixture', parentFolderId: null },
+    });
+    const offlineCursor = (await restartStore.syncStatusV2(owner.id)).cursor;
+    const oldCheckpoint = await bootstrap.create(owner.id, '2026-09-04');
+    await v2Store.applyMutationIdempotent(owner.id, clientId, {
+      mutationId: uuidv7(),
+      command: 'task.delete',
+      entityId: discardedTask,
+      baseVersion: 1,
+      occurredAt: new Date().toISOString(),
+      payload: {},
+    });
+    const lastCursor = (await restartStore.syncStatusV2(owner.id)).cursor;
+    assert(BigInt(lastCursor) > BigInt(offlineCursor), 'delete did not advance the feed');
+    await cleanupDatabase.query(
+      'UPDATE sync_changes SET committed_at = $2 WHERE owner_id = $1 AND protocol_version = 2',
+      [owner.id, '2001-01-01T00:00:00.000Z'],
+    );
+    assert((await restartStore.runMaintenance()).syncChanges > 0, 'fixture was not pruned');
+    const afterPrune = await bootstrapPeer.syncStatusV2(owner.id);
+    assert(
+      afterPrune.cursor === lastCursor && afterPrune.oldestCursor === lastCursor,
+      'pruned owner lost its durable cursor boundary',
+    );
+    assert(
+      isDeepStrictEqual(await bootstrapPeer.syncStatusV2(ownerB), untouched),
+      'pruning another owner invalidated the unrelated feed',
+    );
+    for (const cursor of ['0', beforePrune.cursor, offlineCursor]) {
+      await expectDomainError(
+        () => bootstrapPeer.syncPullV2(owner.id, cursor, 200),
+        'SYNC_CURSOR_EXPIRED',
+      );
+    }
+    await expectDomainError(
+      () => peerBootstrap.page(owner.id, oldCheckpoint.snapshotId, 0),
+      'SYNC_CURSOR_EXPIRED',
+    );
+    const recovery = await peerBootstrap.create(owner.id, '2026-09-04');
+    assert(recovery.cursor === lastCursor, 'fresh bootstrap rewound the empty feed');
+    for (let page = 0; page < recovery.pageCount; page++) {
+      const batch = await peerBootstrap.page(owner.id, recovery.snapshotId, page);
+      assert(
+        !batch.changes.some((row) => row.entityId === discardedTask),
+        'deleted task resurrected',
+      );
+    }
+    const caughtUp = await bootstrapPeer.syncPullV2(owner.id, recovery.cursor, 200);
+    assert(!caughtUp.hasMore && !caughtUp.changes.length, 'fresh bootstrap cannot catch up');
+
     console.log(
-      `PASS: ${engine} migration, row-level transaction, owner isolation, two-process concurrency, idempotency, rollback, restart, multi-placement invariants, SqlTreeStore v2 delete preview/tree deletion, and hash-only MCP token persistence; cursor ${afterRestart.cursor}`,
+      `PASS: ${engine} migration, row-level transaction, owner isolation, two-process concurrency, idempotency, rollback, restart, multi-placement invariants, SqlTreeStore v2 delete preview/tree deletion, history recovery and hash-only MCP token persistence; cursor ${afterRestart.cursor}`,
     );
   } finally {
     for (const store of stores) {

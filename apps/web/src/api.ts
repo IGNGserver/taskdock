@@ -22,13 +22,26 @@ import {
 } from '@devtodo/sync-client';
 import {
   activateLocalCache,
+  activeOwner,
   applyOfflineWrite,
+  cacheCursor,
+  isHistoryBlocked,
   cacheMutationSideEffects,
   cacheResponse,
   localCacheGeneration,
   readCachedV2,
   readLocal,
+  SupersededRead,
 } from './local.js';
+import {
+  failureDescription,
+  incompatibility,
+  olderThan,
+  pageState,
+  reportPage,
+  resetPages,
+  type HubCapabilities,
+} from './sync-status.js';
 import { recordNetworkSample } from './network-policy.js';
 import { isAuthLocallyLocked } from './auth-lock.js';
 import { normalizeHubOrigin } from './hub-origin.js';
@@ -45,8 +58,16 @@ let accessToken: string | null = null;
 let refreshPromise: Promise<boolean> | null = null;
 let secureStorageSetup: Promise<void> | null = null;
 let lastRefreshFailure: RefreshFailureKind | null = null;
+let refreshError: unknown;
 const localRevalidations = new Map<string, Promise<unknown>>();
 let mutationRevision = 0;
+let workspace: {
+  generation: number;
+  verify: (force?: boolean) => Promise<HubCapabilities>;
+  blocked?: ApiError;
+} | null = null;
+let tokenHubId: string | undefined;
+export const clientVersion = import.meta.env?.TASKDOCK_VERSION || '2.1.0';
 
 export class ApiError extends Error {
   constructor(
@@ -81,11 +102,20 @@ export type RefreshFailureKind = 'network' | 'revoked' | 'transient';
 /** Codes that prove the stored refresh token itself is dead. */
 const SESSION_REVOCATION_CODES = new Set(['AUTH_SESSION_REVOKED', 'AUTH_INVALID_CREDENTIALS']);
 
-export function setAccessToken(token: string | null): void {
+export function setAccessToken(token: string | null, hubId?: string): void {
   accessToken = token;
+  tokenHubId = hubId;
 }
 export function getAccessToken(): string | null {
   return accessToken;
+}
+
+export function sessionHub() {
+  return tokenHubId;
+}
+
+export function getRefreshError() {
+  return refreshError;
 }
 
 export function isNativeClient(): boolean {
@@ -241,7 +271,11 @@ async function requestNetwork<T>(
   else init.signal?.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(
     () => controller.abort(new DOMException('请求超时', 'TimeoutError')),
-    path.startsWith('/sync/') ? 60_000 : 15_000,
+    ['/sync/capabilities', '/sync/status'].includes(path)
+      ? 5_000
+      : path.startsWith('/sync/')
+        ? 60_000
+        : 15_000,
   );
   try {
     return await requestNetworkBound<T>(
@@ -273,6 +307,7 @@ async function requestNetworkBound<T>(
     for (const [key, value] of previousHeaders) headers.set(key, value);
   }
   headers.set('Accept', 'application/json');
+  headers.set('X-TaskDock-Folder-Model', 'stateless-v1');
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
   else headers.delete('Authorization');
@@ -283,6 +318,9 @@ async function requestNetworkBound<T>(
   const controlPath =
     path.startsWith('/sync/') || path.startsWith('/auth/') || path.startsWith('/bootstrap');
   const writing = !['GET', 'HEAD', 'OPTIONS'].includes(method) && !controlPath;
+  const pageRead = apiBase === API_V2_BASE && method === 'GET' && !controlPath;
+  const fence = pageRead ? { cursor: await cacheCursor() } : undefined;
+  if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
   const readRevision = mutationRevision;
   if (writing) mutationRevision++;
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
@@ -291,7 +329,23 @@ async function requestNetworkBound<T>(
   }
   let response: Response;
   try {
-    response = await fetch(`${getHubOrigin()}${apiBase}${path}`, {
+    let networkPath = path;
+    if (apiBase === API_V2_BASE && !controlPath && workspace?.generation === generation) {
+      if (!navigator.onLine) throw new TypeError('offline');
+      const capabilities = await workspace.verify();
+      if (await isHistoryBlocked())
+        throw new ApiError('WORKSPACE_BLOCKED', '中枢历史回退，请先核对并重试同步', null, 409);
+      if (capabilities.directoryPaging === false && path.startsWith('/tree/children?')) {
+        const params = new URLSearchParams(path.split('?')[1]);
+        if (params.has('cursor'))
+          throw new ApiError('SYNC_CURSOR_EXPIRED', '中枢只支持完整目录，请重新加载', null, 410);
+        params.delete('limit');
+        networkPath = '/tree/children?' + params.toString();
+      }
+      if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
+      if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
+    }
+    response = await fetch(`${getHubOrigin()}${apiBase}${networkPath}`, {
       ...init,
       headers,
       credentials: 'include',
@@ -304,7 +358,8 @@ async function requestNetworkBound<T>(
       if (
         allowLocalFallback &&
         ['GET', 'HEAD', 'OPTIONS'].includes(method) &&
-        !pathname.startsWith('/sync/')
+        !pathname.startsWith('/sync/') &&
+        pathname !== '/me'
       ) {
         const localValue =
           apiBase === API_V2_BASE ? await readCachedV2(path) : await readLocal(cachePath);
@@ -317,24 +372,33 @@ async function requestNetworkBound<T>(
     throw error;
   }
   if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
-  recordNetworkSample(performance.now() - started);
+  const headersAt = performance.now();
   if (response.status === 401 && retry && !path.startsWith('/auth/')) {
     const refreshed = await refreshAccessToken();
-    if (refreshed)
+    if (refreshed && generation === localCacheGeneration())
       return requestNetwork<T>(path, init, false, headers, allowLocalFallback, apiBase);
   }
   if (!response.ok) {
+    if (response.status === 404 && response.headers.get('Content-Type')?.includes('text/html'))
+      throw new ApiError('INVALID_RESPONSE', '代理未转发中枢接口，请检查配置', null, 502);
     const body = (await response.json().catch(() => ({}))) as {
       code?: string;
       message?: string;
       details?: unknown;
     };
-    throw new ApiError(
+    const failure = new ApiError(
       body.code ?? 'INTERNAL_ERROR',
       body.message ?? '请求失败',
       body.details,
       response.status,
     );
+    if (
+      workspace?.generation === generation &&
+      (body.details as { reason?: string } | null)?.reason === 'cursor_ahead'
+    ) {
+      workspace.blocked = failure;
+    }
+    throw failure;
   }
   if (response.status === 204) {
     if (writing) mutationRevision++;
@@ -342,11 +406,53 @@ async function requestNetworkBound<T>(
     return undefined as T;
   }
   const value = (await response.json()) as T;
+  const parsedAt = performance.now();
+  recordNetworkSample(parsedAt - started);
   if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
   if (!writing && readRevision !== mutationRevision && !controlPath)
     throw new DOMException('读取期间数据已变化', 'AbortError');
   if (writing) mutationRevision++;
-  if (!path.startsWith('/sync/')) await cacheResponse(cachePath, value);
+  if (pageRead && /^\/(today|tree\/children)\?/.test(path)) {
+    const result = value as {
+      items?: unknown[];
+      point?: unknown;
+      nextCursor?: string;
+      hasMore?: boolean;
+      complete?: boolean;
+    };
+    if (
+      !Array.isArray(result?.items) ||
+      (result.hasMore && !result.nextCursor) ||
+      (path.startsWith('/today?') &&
+        (result.point === undefined ||
+          result.nextCursor ||
+          result.complete === false ||
+          (result.point === null && result.items.length)))
+    )
+      throw new ApiError('INVALID_RESPONSE', '页面数据不完整，请重试', null, 502);
+  }
+  if (!controlPath && path !== '/me') {
+    try {
+      await cacheResponse(cachePath, value, fence);
+    } catch (cause) {
+      if (!(cause instanceof SupersededRead) || generation !== localCacheGeneration()) throw cause;
+      const current = await readCachedV2(path);
+      if (current === undefined)
+        throw new ApiError('READ_CHANGED', '数据已变化，请刷新后重试', null, 409);
+      return current as T;
+    }
+  }
+  if (pageRead && generation === localCacheGeneration())
+    reportPage(path, {
+      source: 'network',
+      checked: Date.now(),
+      elapsed: Math.round(performance.now() - started),
+      timings: {
+        headers: Math.round(headersAt - started),
+        body: Math.round(parsedAt - headersAt),
+        cache: Math.round(performance.now() - parsedAt),
+      },
+    });
   if (method === 'DELETE') await cacheMutationSideEffects(cachePath, method);
   return value;
 }
@@ -395,7 +501,12 @@ export async function refreshAccessToken(signal?: AbortSignal): Promise<boolean>
       if (candidate) await saveNativePendingRefreshToken(candidate);
       const nativeChallenge = isNativeClient() ? await requestNativeChallenge(signal) : undefined;
       if (generation !== localCacheGeneration() || signal?.aborted) return false;
-      const result = await requestV1<{ accessToken: string; refreshToken?: string }>(
+      const result = await requestV1<{
+        accessToken: string;
+        refreshToken?: string;
+        user?: UserDto;
+        hubId?: string;
+      }>(
         '/auth/refresh',
         {
           method: 'POST',
@@ -414,7 +525,15 @@ export async function refreshAccessToken(signal?: AbortSignal): Promise<boolean>
         setAccessToken(null);
         return false;
       }
-      setAccessToken(result.accessToken);
+      if (activeOwner() && result.user?.id && result.user.id !== activeOwner()) {
+        lastRefreshFailure = 'revoked';
+        setAccessToken(null);
+        if (typeof window !== 'undefined')
+          window.dispatchEvent(new Event('devtodo:session-changed'));
+        return false;
+      }
+      if (!result.accessToken) throw new Error('会话响应格式无效');
+      setAccessToken(result.accessToken, result.hubId);
       if (ownsNativeToken && candidate) {
         // An older Hub answers with its own generated token; honour it.
         await saveNativeRefreshToken(result.refreshToken?.trim() || candidate);
@@ -425,6 +544,9 @@ export async function refreshAccessToken(signal?: AbortSignal): Promise<boolean>
       if (generation !== localCacheGeneration()) return false;
       lastRefreshFailure = classifyRefreshFailure(error);
       setAccessToken(null);
+      refreshError = error;
+      if (lastRefreshFailure === 'revoked' && typeof window !== 'undefined' && activeOwner())
+        window.dispatchEvent(new Event('devtodo:session-changed'));
       return false;
     } finally {
       refreshPromise = null;
@@ -490,6 +612,7 @@ export function createSyncEngine(db: DevTodoDatabase): V2SyncEngine {
   const clientId = createBrowserSyncId();
   activateLocalCache(db, clientId);
   const generation = localCacheGeneration();
+  resetPages();
   const bound = async <T>(operation: () => Promise<T>): Promise<T> => {
     if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
     const result = await operation();
@@ -505,7 +628,102 @@ export function createSyncEngine(db: DevTodoDatabase): V2SyncEngine {
       day: '2-digit',
     }).format(new Date());
   };
+  let verifying: Promise<HubCapabilities> | undefined;
+  let verifiedAt = 0;
+  let capabilities: HubCapabilities = {};
+  function verify(force = false): Promise<HubCapabilities> {
+    if (generation !== localCacheGeneration())
+      return Promise.reject(new DOMException('会话已变化', 'AbortError'));
+    if (!force && workspace?.blocked) return Promise.reject(workspace.blocked);
+    if (verifying) return verifying;
+    if (!force && accessToken && Date.now() - verifiedAt < 60_000)
+      return Promise.resolve(capabilities);
+    verifying = bound(async () => {
+      if (!accessToken && !(await refreshAccessToken())) {
+        if (getLastRefreshFailure() === 'network') throw new TypeError('offline');
+        throw new ApiError('AUTH_REQUIRED', '请重新登录原账户', null, 401);
+      }
+      const info = await requestNetwork<HubCapabilities>(
+        '/sync/capabilities',
+        {},
+        true,
+        undefined,
+        false,
+        API_V2_BASE,
+      ).catch((error) => {
+        if (error instanceof ApiError && error.status === 404)
+          return requestNetwork<HubCapabilities>(
+            '/sync/status',
+            {},
+            true,
+            undefined,
+            false,
+            API_V2_BASE,
+          );
+        throw error;
+      });
+      if (generation !== localCacheGeneration() || !workspace)
+        throw new DOMException('会话已变化', 'AbortError');
+      if (
+        !info ||
+        typeof info !== 'object' ||
+        Array.isArray(info) ||
+        !Number.isInteger(info.protocolVersion) ||
+        (info.minClientVersion !== undefined && typeof info.minClientVersion !== 'string') ||
+        (info.hubId !== undefined && typeof info.hubId !== 'string') ||
+        (info.supportedSyncProtocols !== undefined &&
+          (!Array.isArray(info.supportedSyncProtocols) ||
+            !info.supportedSyncProtocols.every(Number.isInteger)))
+      )
+        throw new ApiError('INVALID_RESPONSE', '中枢能力响应异常，请检查代理', null, 502);
+      const recorded = (await db.syncMeta.get('v2:hub'))?.value;
+      const reason =
+        incompatibility(info, clientVersion, recorded ?? tokenHubId) ??
+        incompatibility({ protocolVersion: 2, hubId: tokenHubId }, clientVersion, recorded);
+      if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
+      if (reason) {
+        const upgradeRequired =
+          info.minClientVersion &&
+          olderThan(clientVersion, info.minClientVersion) === true &&
+          (!info.hubId || !(recorded ?? tokenHubId) || info.hubId === (recorded ?? tokenHubId)) &&
+          (!recorded || !tokenHubId || recorded === tokenHubId);
+        workspace.blocked = new ApiError('WORKSPACE_BLOCKED', reason, { upgradeRequired }, 409);
+        throw workspace.blocked;
+      }
+      const id = info.hubId ?? tokenHubId;
+      if (recorded && !id) {
+        workspace.blocked = new ApiError(
+          'WORKSPACE_BLOCKED',
+          '无法核对原中枢身份，请检查代理或重新登录',
+          null,
+          409,
+        );
+        throw workspace.blocked;
+      }
+      if (!recorded && id)
+        await db.transaction('rw', db.syncMeta, async () => {
+          const pinned = (await db.syncMeta.get('v2:hub'))?.value;
+          if (pinned && id !== pinned)
+            throw new ApiError('WORKSPACE_BLOCKED', '中枢身份已变化，请核对地址', null, 409);
+          await db.syncMeta.put({ key: 'v2:hub', value: id });
+        });
+      if (typeof info.serverVersion === 'string' && info.serverVersion)
+        await db.syncMeta.put({ key: 'v2:serverVersion', value: info.serverVersion });
+      if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
+      if (workspace.blocked?.code === 'WORKSPACE_BLOCKED') workspace.blocked = undefined;
+      capabilities = info;
+      verifiedAt = Date.now();
+      return info;
+    }).finally(() => {
+      verifying = undefined;
+    });
+    return verifying;
+  }
+  workspace = { generation, verify };
   const transport: V2SyncTransport = {
+    verify: async () => {
+      await verify(true);
+    },
     push: (body) =>
       bound(() =>
         requestV2<Awaited<ReturnType<V2SyncTransport['push']>>>('/sync/push', {
@@ -514,17 +732,39 @@ export function createSyncEngine(db: DevTodoDatabase): V2SyncEngine {
         }),
       ),
     pull: (cursor, limit) =>
-      bound(() =>
-        requestV2<Awaited<ReturnType<V2SyncTransport['pull']>>>(
+      bound(async () => {
+        const result = await requestV2<Awaited<ReturnType<V2SyncTransport['pull']>>>(
           `/sync/pull?cursor=${encodeURIComponent(cursor)}&limit=${limit}`,
-        ),
-      ),
+        ).catch(async (error) => {
+          if (
+            workspace?.generation === generation &&
+            workspace.blocked?.code === 'SYNC_CURSOR_EXPIRED'
+          )
+            await db.syncMeta.put({ key: 'v2:history-blocked', value: cursor });
+          throw error;
+        });
+        if (generation !== localCacheGeneration())
+          throw new DOMException('会话已变化', 'AbortError');
+        if (
+          workspace?.generation === generation &&
+          workspace.blocked?.code === 'SYNC_CURSOR_EXPIRED'
+        )
+          workspace.blocked = undefined;
+        if (await db.syncMeta.get('v2:history-blocked'))
+          await db.syncMeta.delete('v2:history-blocked');
+        return result;
+      }),
     snapshot: () =>
       bound(() => requestV2<Awaited<ReturnType<V2SyncTransport['snapshot']>>>('/sync/snapshot')),
     preview: () =>
-      bound(async () =>
-        requestV2(`/sync/preview?localDate=${await localDate()}&parentFolderId=root`),
-      ),
+      bound(async () => {
+        if (capabilities.pagedSnapshot === false)
+          throw new ApiError('LEGACY', '仅支持完整快照', null, 404);
+        if (capabilities.preview === false) return { complete: false as const, changes: [] };
+        return requestV2<Awaited<ReturnType<NonNullable<V2SyncTransport['preview']>>>>(
+          `/sync/preview?localDate=${await localDate()}&parentFolderId=root`,
+        );
+      }),
     beginBootstrap: () =>
       bound(async () =>
         requestV2('/sync/bootstrap', {
@@ -641,13 +881,26 @@ export async function requestV2<T>(path: string, init: RequestInit = {}): Promis
     new URLSearchParams(path.split('?')[1]).get('cursor')?.startsWith('local.');
   // Mutation previews, sync and auth must always consult the authority.
   if (method === 'GET' && !path.startsWith('/sync/') && !path.includes('delete-preview')) {
+    const started = performance.now();
     const generation = localCacheGeneration();
     const local = await readCachedV2(path).catch(() => undefined);
     if (init.signal?.aborted) throw init.signal.reason;
     if (generation !== localCacheGeneration()) throw new DOMException('会话已变化', 'AbortError');
     if (local !== undefined) {
       const key = `${generation}:${path}`;
+      const state = pageState(path);
+      reportPage(path, {
+        ...state,
+        source: 'local',
+        elapsed: Math.round(performance.now() - started),
+      });
       if (navigator.onLine && !localDirectoryCursor && !localRevalidations.has(key)) {
+        reportPage(path, {
+          ...pageState(path),
+          source: 'local',
+          refreshing: true,
+          failure: undefined,
+        });
         const revalidation = requestNetwork<T>(path, init, true, undefined, false, API_V2_BASE)
           .then(async () => {
             const updated = await readCachedV2(path);
@@ -658,8 +911,20 @@ export async function requestV2<T>(path: string, init: RequestInit = {}): Promis
             )
               notifyDataChanged(undefined, detailOnlyRevalidationId(path, local, updated));
           })
-          .catch(() => undefined)
-          .finally(() => localRevalidations.delete(key));
+          .catch((cause) => {
+            if (generation === localCacheGeneration() && !init.signal?.aborted)
+              reportPage(path, {
+                ...pageState(path),
+                source: 'local',
+                failure: failureDescription(cause),
+              });
+          })
+          .finally(() => {
+            localRevalidations.delete(key);
+            const current = pageState(path);
+            if (generation === localCacheGeneration() && current?.refreshing)
+              reportPage(path, { ...current, refreshing: false });
+          });
         localRevalidations.set(key, revalidation);
       }
       return local as T;

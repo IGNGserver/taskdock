@@ -9,6 +9,8 @@ import {
   type BootstrapChange,
 } from '../src/sync-bootstrap.js';
 import { MemoryTreeStore } from '../src/tree-store.js';
+import { SqlTreeStore } from '../src/sql-tree-store.js';
+import type { SqlStore } from '../src/sql-store.js';
 
 const apps: FastifyInstance[] = [];
 afterEach(async () => {
@@ -20,6 +22,7 @@ async function boot() {
   const { app } = await buildServer({
     store: new MemoryStore(),
     config: {
+      appVersion: '2.4.1-rc.3',
       bootstrapToken: token,
       logLevel: 'silent',
       webRoot: '/nonexistent/taskdock-web',
@@ -46,6 +49,93 @@ async function boot() {
 }
 
 describe('immutable progressive bootstrap', () => {
+  it('advertises the running version and authenticates capability and identity checks', async () => {
+    const { app, headers, hubId } = await boot();
+    const requestId = randomUUID();
+    const compatibility = {
+      serverVersion: '2.4.1-rc.3',
+      minClientVersion: '2.0.0',
+      supportedSyncProtocols: [2],
+      supportedApiVersions: [2],
+    };
+    for (const url of ['/version', '/api/v1/bootstrap/status']) {
+      const response = await app.inject({ url });
+      expect(response.json()).toMatchObject(compatibility);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.json()).not.toHaveProperty('hubId');
+    }
+    for (const url of ['/api/v2/status', '/api/v2/sync/capabilities']) {
+      expect((await app.inject({ url })).statusCode).toBe(401);
+      const response = await app.inject({
+        url,
+        headers: { ...headers, 'x-request-id': requestId },
+      });
+      expect(response.json()).toMatchObject({ ...compatibility, hubId });
+      expect(response.headers['cache-control']).toBe('private, no-store');
+      if (url.endsWith('/capabilities')) {
+        expect(response.json()).toMatchObject({
+          protocolVersion: 2,
+          pagedSnapshot: true,
+          pageSize: 200,
+          preview: true,
+          directoryPaging: true,
+        });
+        expect(response.headers['x-request-id']).toBe(requestId);
+        expect(response.headers['server-timing']).toMatch(
+          /^sync;dur=[\d.]+, prepare;dur=[\d.]+, handler;dur=[\d.]+, serialize;dur=[\d.]+$/,
+        );
+      }
+    }
+    const ahead = await app.inject({ url: '/api/v2/sync/pull?cursor=123456', headers });
+    expect(ahead.statusCode).toBe(410);
+    expect(ahead.json()).toMatchObject({
+      code: 'SYNC_CURSOR_EXPIRED',
+      details: { scope: 'sync', reason: 'cursor_ahead' },
+    });
+  });
+
+  it.each([0, 1, 200, 201])(
+    'stops after a short keyset read with %i rows per table',
+    async (count) => {
+      const pages: BootstrapChange[][] = [];
+      let reads = 0;
+      const sql = {
+        dialect: 'postgres',
+        withMutation: async <T>(operation: () => Promise<T>) => operation(),
+        syncStatusV2: async () => ({ cursor: '42' }),
+        v2Query: async (query: string, params: unknown[]) => {
+          if (query.includes('FROM user_settings'))
+            return { rows: [{ owner_id: 'owner', version: 1 }] };
+          if (query.includes('deleted_at IS NULL')) {
+            reads++;
+            const start = Number(params[1] ?? 0);
+            const take = Number(/LIMIT (\d+)/.exec(query)?.[1]);
+            return {
+              rows: Array.from({ length: Math.min(take, count - start) }, (_, index) => ({
+                id: String(start + index + 1),
+                version: 1,
+              })),
+            };
+          }
+          if (query.includes('INSERT INTO sync_bootstrap_pages'))
+            pages.push(JSON.parse(String(params[2])));
+          return { rows: [] };
+        },
+      } as unknown as SqlStore;
+      const manifest = await new BootstrapSnapshots(new SqlTreeStore(sql)).create(
+        'owner',
+        '2026-12-19',
+      );
+      expect(manifest.pageCount).toBe(pages.length);
+      const rows = pages.flat();
+      expect(rows).toHaveLength(9 * count + 1);
+      expect(new Set(rows.map((row) => row.entityType + ':' + row.entityId)).size).toBe(
+        rows.length,
+      );
+      expect(reads).toBe(8 * (Math.floor(count / 200) + 1) + Math.floor(count / 50) + 1);
+    },
+  );
+
   it('bounds HTTP incremental responses without skipping large notes or advancing past them', async () => {
     const { app, headers } = await boot();
     const before = (await app.inject({ url: '/api/v2/sync/status', headers })).json()
@@ -242,6 +332,37 @@ describe('immutable progressive bootstrap', () => {
           page.reduce((n, item) => n + Buffer.byteLength(JSON.stringify(item)), 0) <= 512_000,
       ),
     ).toBe(true);
+  });
+
+  it('keeps the partial Today window distinct from the complete read, including nested tasks', async () => {
+    const tree = new MemoryTreeStore();
+    const owner = randomUUID();
+    const date = '2026-10-18';
+    const today = tree.createDate(owner, date);
+    for (let index = 0; index < 101; index++) {
+      const folder = tree.createFolder(owner, { title: `folder ${index}`, parentFolderId: null });
+      const { task } = tree.createTask(owner, {
+        title: `task ${index}`,
+        parentFolderId: folder.id,
+      });
+      tree.addPlacement(owner, task.id, today.id);
+    }
+    const bootstrap = new BootstrapSnapshots(tree);
+    const preview = await bootstrap.preview(owner, date, null);
+    expect(preview.coverage).toEqual({
+      parentFolderId: null,
+      localDate: date,
+      limit: 100,
+      foldersHasMore: true,
+      tasksHasMore: false,
+      placementsHasMore: true,
+    });
+    for (const type of ['folder', 'placement', 'task'])
+      expect(preview.changes.filter((item) => item.entityType === type)).toHaveLength(100);
+    expect((await bootstrap.today(owner, date)).items).toHaveLength(101);
+    expect((await bootstrap.preview(owner, '2026-10-19', null)).coverage.placementsHasMore).toBe(
+      false,
+    );
   });
 
   it('reports truncated preview coverage and coalesces simultaneous snapshot creation', async () => {

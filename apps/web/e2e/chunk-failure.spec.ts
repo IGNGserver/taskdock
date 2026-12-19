@@ -98,6 +98,7 @@ async function mockSession(page: Page) {
     const path = url.pathname.replace('/api/v2', '');
     const method = route.request().method();
     if (path === '/sync/preview') return json(route, { changes: [], complete: false });
+    if (path === '/sync/capabilities') return json(route, { protocolVersion: 2 });
     if (path === '/sync/bootstrap')
       return json(route, { code: 'NOT_FOUND', message: 'not found' }, 404);
     if (path === '/sync/status')

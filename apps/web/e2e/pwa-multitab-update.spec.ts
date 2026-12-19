@@ -42,6 +42,7 @@ const test = base.extend<{ pwaFixture: PwaFixture }>({
           if (path.endsWith('/bootstrap/status')) body = { initialized: true };
           else if (path.endsWith('/auth/refresh'))
             body = { accessToken: 'pwa-update-synthetic-token' };
+          else if (path.endsWith('/sync/capabilities')) body = { protocolVersion: 2 };
           else if (path.endsWith('/me'))
             body = {
               user,

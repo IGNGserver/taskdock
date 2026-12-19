@@ -299,7 +299,7 @@ fun WorkflowsV2Screen(
                 if (stages.isEmpty()) {
                     EmptyState(
                         icon = Icons.Default.AccountTree,
-                        title = "当前流程暂无阶段",
+                        title = "本机当前流程暂无阶段",
                         description = "点击下方添加第一个阶段（如：待开始、进行中）。",
                         action = {
                             FilledTonalButton(
@@ -614,7 +614,7 @@ private fun ExpressiveStageBlock(
 
             if (visibleMemberships.isEmpty()) {
                 Text(
-                    text = "阶段暂无任务，点击右上角菜单添加或新建任务",
+                    text = "本机阶段暂无任务，点击右上角菜单添加或新建任务",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -792,7 +792,7 @@ private fun WorkflowDirectoryTaskPickerDialog(
 
                     if (visibleFolders.isEmpty() && visibleTasks.isEmpty()) {
                         Text(
-                            text = if (query.trim().isNotEmpty()) "没有匹配的任务" else "此目录下没有未完成任务",
+                            text = if (query.trim().isNotEmpty()) "本机没有匹配的任务" else "本机此目录下没有未完成任务",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(vertical = 16.dp),

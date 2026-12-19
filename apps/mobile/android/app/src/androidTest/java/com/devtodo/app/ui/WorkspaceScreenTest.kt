@@ -537,7 +537,7 @@ class WorkspaceScreenTest {
 
         compose.onNodeWithText("今天").performClick()
         waitForDescription("返回目录")
-        waitForText("已完成 0 / 1")
+        waitForText("已加载的安排中完成 0 / 1")
         waitForText(task.title)
         screenshot("app-today")
         compose.onNodeWithContentDescription("返回目录").performClick()
@@ -810,7 +810,7 @@ class WorkspaceScreenTest {
     fun deletedArchivedTaskIsExcludedFromArchiveQuery() {
         runBlocking { db.taskDao().upsertTask(task.copy(archivedAt = now, deletedAt = now)) }
         compose.setContent { DevTodoTheme(dynamicColor = false) { ArchiveCenterV2Screen(vm, {}) } }
-        waitForText("暂无归档内容")
+        waitForText("本机暂无归档内容")
         compose.onNodeWithText("管理层权限重构（Ip数据库）").assertDoesNotExist()
     }
     @Test

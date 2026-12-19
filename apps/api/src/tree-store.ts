@@ -2,7 +2,6 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type {
   FolderAggregateDto,
   FolderDto,
-  FolderStatus,
   NoteDto,
   PlacementDto,
   TaskDetailV2Dto,
@@ -30,7 +29,6 @@ import {
   planSiblingRankMove,
   sortTreeItems,
   stepTransition,
-  transitionFolder,
   transitionTask,
   validateLocalDate,
 } from '@devtodo/domain';
@@ -40,8 +38,6 @@ type NullableDate = string | null;
 
 interface FolderRecord extends FolderDto {
   ownerId: string;
-  status: FolderStatus;
-  completedAt: NullableDate;
   deletedAt: NullableDate;
 }
 interface TreeTaskRecord extends TreeTaskDto {
@@ -162,12 +158,12 @@ export interface V2TreeStore {
   getFolderPath(ownerId: string, id: string): Array<Pick<FolderDto, 'id' | 'title'>>;
   createFolder(
     ownerId: string,
-    input: { id?: string; parentFolderId: string | null; title: string; status?: FolderStatus },
+    input: { id?: string; parentFolderId: string | null; title: string },
   ): FolderDto;
   updateFolder(
     ownerId: string,
     id: string,
-    patch: string | { title?: string; status?: FolderStatus },
+    patch: string | { title?: string },
     baseVersion: number,
   ): FolderDto;
   moveTree(
@@ -177,7 +173,8 @@ export interface V2TreeStore {
       parentFolderId: string | null;
       before?: { kind: 'FOLDER' | 'TASK'; id: string } | null;
       after?: { kind: 'FOLDER' | 'TASK'; id: string } | null;
-      expectedStatus: TaskStatus;
+      /** Required guard for TASK moves; ignored for legacy FOLDER moves. */
+      expectedStatus?: TaskStatus;
       baseVersion: number;
     },
   ): TreeItemDto;
@@ -661,7 +658,7 @@ export class MemoryTreeStore implements V2TreeStore {
 
   createFolder(
     ownerId: string,
-    input: { id?: string; parentFolderId: string | null; title: string; status?: FolderStatus },
+    input: { id?: string; parentFolderId: string | null; title: string },
   ): FolderDto {
     this.ensureOwner(ownerId);
     assertTreeParentIsActiveFolder(input.parentFolderId, this.ownerFolders(ownerId));
@@ -672,15 +669,11 @@ export class MemoryTreeStore implements V2TreeStore {
       throw new DomainError('MUTATION_REJECTED', '目录实体 ID 已存在');
     const rank = this.nextSiblingRank(ownerId, input.parentFolderId, 'FOLDER');
     const now = this.now();
-    const initialStatus = input.status ?? 'TODO';
-    const transitioned = transitionFolder('TODO', initialStatus, new Date(now), null);
     const folder: FolderRecord = {
       id,
       ownerId,
       parentFolderId: input.parentFolderId,
       title,
-      status: transitioned.status,
-      completedAt: transitioned.completedAt ? transitioned.completedAt.toISOString() : null,
       rank,
       version: 1,
       createdAt: now,
@@ -695,33 +688,19 @@ export class MemoryTreeStore implements V2TreeStore {
   updateFolder(
     ownerId: string,
     id: string,
-    patch: string | { title?: string; status?: FolderStatus },
+    patch: string | { title?: string },
     baseVersion: number,
   ): FolderDto {
     const folder = this.folder(ownerId, id);
     this.assertVersion(folder.version, baseVersion, this.folderDto(folder));
     const input = typeof patch === 'string' ? { title: patch } : patch;
-    if (input.title === undefined && input.status === undefined)
-      throw new DomainError('VALIDATION_FAILED', '文件夹更新内容无效');
-    if (input.title !== undefined) {
-      const normalized = input.title.trim();
-      if (!normalized || normalized.length > 160)
-        throw new DomainError('VALIDATION_FAILED', '文件夹名称无效');
-      folder.title = normalized;
-    }
-    const now = this.now();
-    if (input.status !== undefined) {
-      const transitioned = transitionFolder(
-        folder.status ?? 'TODO',
-        input.status,
-        new Date(now),
-        folder.completedAt,
-      );
-      folder.status = transitioned.status;
-      folder.completedAt = transitioned.completedAt ? transitioned.completedAt.toISOString() : null;
-    }
+    if (input.title === undefined) throw new DomainError('VALIDATION_FAILED', '文件夹更新内容无效');
+    const normalized = input.title.trim();
+    if (!normalized || normalized.length > 160)
+      throw new DomainError('VALIDATION_FAILED', '文件夹名称无效');
+    folder.title = normalized;
     folder.version += 1;
-    folder.updatedAt = now;
+    folder.updatedAt = this.now();
     this.record(ownerId, 'folder', id, folder.version, 'upsert', this.folderDto(folder));
     return this.folderDto(folder);
   }
@@ -733,7 +712,7 @@ export class MemoryTreeStore implements V2TreeStore {
       parentFolderId: string | null;
       before?: { kind: 'FOLDER' | 'TASK'; id: string } | null;
       after?: { kind: 'FOLDER' | 'TASK'; id: string } | null;
-      expectedStatus: TaskStatus;
+      expectedStatus?: TaskStatus;
       baseVersion: number;
     },
   ): TreeItemDto {
@@ -752,35 +731,42 @@ export class MemoryTreeStore implements V2TreeStore {
     );
     if (input.item.kind === 'FOLDER')
       assertFolderMoveAllowed(input.item.id, input.parentFolderId, this.ownerFolders(ownerId));
-    const currentStatus =
-      input.item.kind === 'FOLDER'
-        ? (current as FolderRecord).status
-        : (current as TreeTaskRecord).status;
-    if (currentStatus !== input.expectedStatus)
-      throw new DomainError('VERSION_CONFLICT', '目录状态已变化', { server: currentStatus });
+    const expectedStatus =
+      input.item.kind === 'TASK'
+        ? (input.expectedStatus ??
+          (() => {
+            throw new DomainError('VALIDATION_FAILED', '移动任务必须提供当前状态');
+          })())
+        : undefined;
+    if (input.item.kind === 'TASK') {
+      const currentStatus = (current as TreeTaskRecord).status;
+      if (currentStatus !== expectedStatus)
+        throw new DomainError('VERSION_CONFLICT', '任务状态已变化', { server: currentStatus });
+    }
     const anchor = input.before ?? input.after ?? null;
     if (anchor) {
+      if (anchor.kind !== input.item.kind)
+        throw new DomainError('VERSION_CONFLICT', '排序锚点已变化');
       const anchorItem = this.findTreeItem(ownerId, anchor);
-      const anchorStatus =
-        anchor.kind === 'FOLDER'
-          ? (anchorItem as FolderRecord).status
-          : (anchorItem as TreeTaskRecord).status;
       const anchorParent =
         anchor.kind === 'FOLDER'
           ? (anchorItem as FolderRecord).parentFolderId
           : (anchorItem as TreeTaskRecord).parentFolderId;
+      const anchorStatus =
+        anchor.kind === 'TASK' ? (anchorItem as TreeTaskRecord).status : undefined;
       if (
         anchorParent !== input.parentFolderId ||
-        anchorStatus !== input.expectedStatus ||
+        anchorStatus !== expectedStatus ||
         anchor.id === input.item.id
       )
         throw new DomainError('VERSION_CONFLICT', '排序锚点已变化');
     }
     const siblings = this.listTreeChildren(ownerId, input.parentFolderId)
-      .filter(
-        (item) =>
-          (item.kind === 'FOLDER' ? item.aggregate.status : item.task.status) ===
-          input.expectedStatus,
+      .filter((item) => item.kind === input.item.kind)
+      .filter((item) =>
+        input.item.kind === 'TASK'
+          ? item.kind === 'TASK' && item.task.status === expectedStatus
+          : item.kind === 'FOLDER',
       )
       .filter(
         (item) =>
@@ -1912,8 +1898,16 @@ export class MemoryTreeStore implements V2TreeStore {
     if (!/^\d+$/.test(cursor)) throw new DomainError('VALIDATION_FAILED', 'cursor 无效');
     const requested = BigInt(cursor);
     const first = this.changes[0];
+    if (requested > this.cursor)
+      throw new DomainError('SYNC_CURSOR_EXPIRED', '本地游标领先于中枢，请核对中枢及其恢复记录', {
+        scope: 'sync',
+        reason: 'cursor_ahead',
+      });
     if (first && requested < first.seq - 1n)
-      throw new DomainError('SYNC_CURSOR_EXPIRED', '同步游标已超过保留窗口');
+      throw new DomainError('SYNC_CURSOR_EXPIRED', '同步游标已超过保留窗口', {
+        scope: 'sync',
+        reason: 'history_expired',
+      });
     const selected = this.changes
       .filter((change) => change.ownerId === ownerId && change.seq > requested)
       .slice(0, Math.min(limit, 500));
@@ -2000,30 +1994,46 @@ export class MemoryTreeStore implements V2TreeStore {
     const base = mutation.baseVersion;
     switch (mutation.command) {
       case 'folder.create':
+        // Legacy clients may still include a folder status; createFolder only
+        // consumes the organizational fields and never persists a lifecycle.
         return this.createFolder(ownerId, {
           id: mutation.entityId,
           parentFolderId: nullableUuid(p.parentFolderId),
           title: stringValue(p.title),
-          status: optionalEnum(p.status, ['TODO', 'IN_PROGRESS', 'DONE']),
         });
-      case 'folder.update':
-        return this.updateFolder(
-          ownerId,
-          mutation.entityId,
-          {
-            title: optionalString(p.title),
-            status: optionalEnum(p.status, ['TODO', 'IN_PROGRESS', 'DONE']),
-          },
-          numberValue(base),
-        );
+      case 'folder.update': {
+        const title = optionalString(p.title);
+        if (title === undefined) {
+          // Legacy queues may still carry a removed folder status-only update.
+          // Acknowledge it idempotently without touching rows, versions,
+          // change feed or the sync cursor so the same batch keeps flowing.
+          if (p.status !== undefined) {
+            const existing = this.folders.get(mutation.entityId);
+            return existing && existing.ownerId === ownerId && !existing.deletedAt
+              ? this.folderDto(existing)
+              : null;
+          }
+          throw new DomainError('VALIDATION_FAILED', '文件夹更新内容无效');
+        }
+        return this.updateFolder(ownerId, mutation.entityId, { title }, numberValue(base));
+      }
       case 'folder.deleteTree':
         return this.deleteTree(ownerId, mutation.entityId, stringValue(p.confirmationToken));
-      case 'tree.move':
+      case 'tree.move': {
+        const item = isRecord(p.item)
+          ? {
+              kind: enumValue(p.item.kind, ['FOLDER', 'TASK'] as const),
+              id: mutation.entityId,
+            }
+          : { kind: enumValue(undefined, ['FOLDER', 'TASK'] as const), id: mutation.entityId };
+        // Tasks keep the status-group optimistic guard. Folder moves ignore
+        // legacy expectedStatus payloads because folders have no status.
+        const expectedStatus =
+          item.kind === 'TASK'
+            ? enumValue(p.expectedStatus, ['TODO', 'IN_PROGRESS', 'DONE'])
+            : undefined;
         return this.moveTree(ownerId, {
-          item: {
-            kind: enumValue(isRecord(p.item) ? p.item.kind : undefined, ['FOLDER', 'TASK']),
-            id: mutation.entityId,
-          },
+          item,
           parentFolderId: nullableUuid(p.parentFolderId),
           before:
             p.before && typeof p.before === 'object'
@@ -2033,9 +2043,10 @@ export class MemoryTreeStore implements V2TreeStore {
             p.after && typeof p.after === 'object'
               ? (p.after as { kind: 'FOLDER' | 'TASK'; id: string })
               : null,
-          expectedStatus: enumValue(p.expectedStatus, ['TODO', 'IN_PROGRESS', 'DONE']),
+          expectedStatus,
           baseVersion: numberValue(base),
         });
+      }
       case 'task.create': {
         const created = this.createTask(ownerId, {
           id: mutation.entityId,
@@ -2242,8 +2253,6 @@ export class MemoryTreeStore implements V2TreeStore {
           ownerId,
           parentFolderId: null,
           title: project.name,
-          status: 'TODO',
-          completedAt: null,
           rank: project.rank,
           version: project.version,
           createdAt: project.createdAt,
@@ -2706,24 +2715,11 @@ export class MemoryTreeStore implements V2TreeStore {
     return new Date().toISOString();
   }
   private folderDto(row: FolderRecord): FolderDto {
-    const {
-      id,
-      parentFolderId,
-      title,
-      status = 'TODO',
-      completedAt = null,
-      rank,
-      version,
-      deletedAt,
-      createdAt,
-      updatedAt,
-    } = row;
+    const { id, parentFolderId, title, rank, version, deletedAt, createdAt, updatedAt } = row;
     return {
       id,
       parentFolderId,
       title,
-      status,
-      completedAt,
       rank,
       version,
       deletedAt,

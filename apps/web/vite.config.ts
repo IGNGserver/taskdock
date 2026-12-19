@@ -15,6 +15,9 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
+  define: {
+    'import.meta.env.TASKDOCK_VERSION': JSON.stringify(process.env['TASKDOCK_VERSION'] || '2.1.0'),
+  },
   resolve: {
     dedupe: ['react', 'react-dom'],
   },

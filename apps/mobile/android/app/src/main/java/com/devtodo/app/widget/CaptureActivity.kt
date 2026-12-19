@@ -75,6 +75,7 @@ class CaptureActivity : ComponentActivity() {
                 pureBlack = auth.pureBlack,
             ) {
                 CaptureDialog(
+                    expectedScope = rememberSaveable { syncScope(auth.sessionKey) },
                     folderId = folderId,
                     localDate = localDate,
                     onSaved = {
@@ -90,6 +91,7 @@ class CaptureActivity : ComponentActivity() {
 
 @androidx.compose.runtime.Composable
 private fun CaptureDialog(
+    expectedScope: String,
     folderId: String?,
     localDate: String?,
     onSaved: () -> Unit,
@@ -117,6 +119,7 @@ private fun CaptureDialog(
         scope.launch {
             val result = WidgetTaskCommands(context).capture(
                 title = normalized,
+                expectedScope = expectedScope,
                 parentFolderId = folderId,
                 localDate = localDate,
             )

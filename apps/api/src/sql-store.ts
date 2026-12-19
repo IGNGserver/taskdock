@@ -53,7 +53,7 @@ import type {
   TimePointRecord,
   UserRecord,
 } from './store.js';
-import { SYNC_PULL_QUERY } from './sql-statements.js';
+import { SYNC_PULL_QUERY, V2_FLOOR, V2_HEAD } from './sql-statements.js';
 
 type Row = Record<string, unknown>;
 
@@ -290,22 +290,47 @@ export class SqlStore implements Store {
     await this.database.warm(count);
   }
 
-  /**
-   * Retention cleanup is deliberately outside the request transaction, so a
-   * mutation never pays for it. PostgreSQL deletes all three classes in one
-   * statement; MySQL refuses to select from the table it deletes from, so it
-   * uses three bounded `DELETE ... ORDER BY ... LIMIT` statements instead.
-   */
+  // MySQL has no DELETE ... RETURNING. Lock a bounded batch and advance the
+  // owner floors and delete those exact rows in the same transaction. Readers
+  // therefore see either the old feed or the new boundary, never a silent gap.
+  private async pruneMysqlChanges(): Promise<number> {
+    return this.withMutation(async () => {
+      const { rows } = await this.query(
+        `SELECT CAST(seq AS CHAR) AS change_seq, owner_id, protocol_version
+         FROM sync_changes WHERE committed_at < NOW(6) - INTERVAL $1 DAY
+         ORDER BY seq LIMIT 1000 FOR UPDATE SKIP LOCKED`,
+        [this.changeRetentionDays],
+      );
+      if (!rows.length) return 0;
+      const boundaries = new Map<string, string>();
+      for (const row of rows) {
+        if (Number(row.protocol_version) === 2)
+          boundaries.set(String(row.owner_id), String(row.change_seq));
+      }
+      for (const [owner, floor] of [...boundaries].sort(([a], [b]) => a.localeCompare(b))) {
+        await this.query(
+          `INSERT INTO v2_sync_history (owner_id, floor_seq) VALUES ($1, $2)
+           ON DUPLICATE KEY UPDATE floor_seq = GREATEST(floor_seq, CAST($2 AS UNSIGNED))`,
+          [owner, floor],
+        );
+      }
+      const ids = rows.map((row) => row.change_seq);
+      const removed = await this.query(
+        `DELETE FROM sync_changes WHERE seq IN (${ids.map((_, index) => `$${index + 1}`).join(',')})`,
+        ids,
+      );
+      return removed.rowCount ?? 0;
+    });
+  }
+
+  /** Bounded retention cleanup stays outside the request transaction. */
   async runMaintenance(): Promise<{
     syncChanges: number;
     mutationReceipts: number;
     nativeChallenges: number;
   }> {
     if (this.database.dialect === 'mysql') {
-      const changes = await this.query(
-        'DELETE FROM sync_changes WHERE committed_at < NOW(6) - INTERVAL $1 DAY ORDER BY seq LIMIT 1000',
-        [this.changeRetentionDays],
-      );
+      const changes = await this.pruneMysqlChanges();
       const receipts = await this.query(
         'DELETE FROM client_mutations WHERE expires_at <= NOW(6) ORDER BY expires_at LIMIT 1000',
       );
@@ -322,7 +347,7 @@ export class SqlStore implements Store {
         'DELETE FROM mcp_audit_events WHERE created_at < NOW(6) - INTERVAL 90 DAY ORDER BY created_at LIMIT 1000',
       );
       return {
-        syncChanges: changes.rowCount ?? 0,
+        syncChanges: changes,
         mutationReceipts: receipts.rowCount ?? 0,
         nativeChallenges: challenges.rowCount ?? 0,
       };
@@ -333,7 +358,13 @@ export class SqlStore implements Store {
            SELECT seq FROM sync_changes
            WHERE committed_at < now() - ($1::double precision * interval '1 day')
            ORDER BY seq LIMIT 1000 FOR UPDATE SKIP LOCKED
-         ) RETURNING 1
+         ) RETURNING owner_id, seq, protocol_version
+       ), advanced_floors AS (
+         INSERT INTO v2_sync_history (owner_id, floor_seq)
+         SELECT owner_id, MAX(seq) FROM deleted_changes WHERE protocol_version = 2
+         GROUP BY owner_id ORDER BY owner_id
+         ON CONFLICT (owner_id) DO UPDATE
+         SET floor_seq = GREATEST(v2_sync_history.floor_seq, EXCLUDED.floor_seq)
        ), deleted_receipts AS (
          DELETE FROM client_mutations WHERE (owner_id, client_id, mutation_id) IN (
            SELECT owner_id, client_id, mutation_id FROM client_mutations
@@ -2627,11 +2658,12 @@ export class SqlStore implements Store {
   ): Promise<{ changes: SyncChange[]; nextCursor: string; hasMore: boolean }> {
     if (!/^\d+$/.test(cursor)) throw new DomainError('VALIDATION_FAILED', 'cursor 无效');
     const requested = BigInt(cursor);
-    // One statement gives a consistent owner check, retention boundary, page
-    // and has-more flag. The previous implementation used 6 sequential queries
-    // inside a repeatable-read transaction on every client pull.
+    // Compare against history from the same statement as the page. Neither
+    // gaps in the global sequence nor retention on another owner imply loss.
     const pageLimit = Math.min(limit, 500);
     const mysql = this.database.dialect === 'mysql';
+    if (requested > (mysql ? 18_446_744_073_709_551_615n : 9_223_372_036_854_775_807n))
+      throw cursorOutsideHistory('cursor_ahead');
     // MySQL's JSON_ARRAYAGG cannot carry the page's ORDER BY, so it returns one
     // extra row and this method trims the page itself.
     const result = await this.query(SYNC_PULL_QUERY[this.database.dialect], [
@@ -2641,14 +2673,10 @@ export class SqlStore implements Store {
     ]);
     const row = result.rows[0];
     if (!row || !truthy(row['owner_ok'])) throw new DomainError('AUTH_REQUIRED', '账户不可用');
-    const oldest = row['oldest'];
-    // A v2 client starts at cursor 0 even when older v1 rows occupy the
-    // global sequence range before the first retained v2 change. Treat that
-    // sentinel as valid; non-zero cursors still honor the retention boundary.
-    if (requested > 0n && oldest !== null && oldest !== undefined) {
-      if (requested < BigInt(String(oldest)) - 1n)
-        throw new DomainError('SYNC_CURSOR_EXPIRED', '同步游标已超过保留窗口');
-    }
+    const floor = BigInt(String(row.floor_seq));
+    const head = BigInt(String(row.head_seq));
+    if (requested < floor) throw cursorOutsideHistory('history_expired');
+    if (requested > head) throw cursorOutsideHistory('cursor_ahead');
     const parsed = Array.isArray(row['changes'])
       ? (row['changes'] as Row[]).map((change) => syncChange(change))
       : [];
@@ -2661,6 +2689,7 @@ export class SqlStore implements Store {
         .slice(0, pageLimit);
       hasMore = parsed.length > pageLimit;
     }
+    if (!changes.length && requested < head) throw cursorOutsideHistory('history_expired');
     const nextCursor = changes.at(-1)?.seq ?? requested;
     return {
       changes,
@@ -2674,19 +2703,13 @@ export class SqlStore implements Store {
   ): Promise<{ cursor: string; oldestCursor: string; protocolVersion: 2 }> {
     const result = await this.query(
       `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND disabled_at IS NULL) AS owner_ok,
-              (SELECT COALESCE(MAX(seq), 0)::text FROM sync_changes
-               WHERE owner_id = $1 AND protocol_version = 2) AS \`cursor\`,
-              (SELECT seq FROM sync_changes WHERE protocol_version = 2
-               ORDER BY seq LIMIT 1) AS oldest`,
+              ${V2_HEAD}::text AS \`cursor\`, ${V2_FLOOR}::text AS floor_seq`,
       [ownerId],
     );
     const row = result.rows[0];
     if (!row || !truthy(row['owner_ok'])) throw new DomainError('AUTH_REQUIRED', '账户不可用');
     const cursor = String(row['cursor'] ?? '0');
-    const oldestCursor =
-      row['oldest'] !== null && row['oldest'] !== undefined
-        ? (BigInt(String(row['oldest'])) - 1n).toString()
-        : cursor;
+    const oldestCursor = String(row.floor_seq);
     return { cursor, oldestCursor, protocolVersion: 2 };
   }
 
@@ -2941,6 +2964,16 @@ function normalizeUsername(value: string): string {
 }
 
 /** MySQL reports booleans and EXISTS as 1/0; PostgreSQL reports true/false. */
+function cursorOutsideHistory(reason: 'history_expired' | 'cursor_ahead'): DomainError {
+  return new DomainError(
+    'SYNC_CURSOR_EXPIRED',
+    reason === 'cursor_ahead'
+      ? '本地游标领先于中枢，请核对中枢及其恢复记录'
+      : '同步历史已过期，请重新获取快照',
+    { scope: 'sync', reason },
+  );
+}
+
 function truthy(value: unknown): boolean {
   return value === true || value === 1 || value === '1';
 }

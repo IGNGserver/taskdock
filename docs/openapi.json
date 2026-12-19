@@ -57,6 +57,47 @@
       }
     },
     "schemas": {
+      "HubCompatibility": {
+        "type": "object",
+        "required": [
+          "serverVersion",
+          "schemaVersion",
+          "supportedApiVersions",
+          "supportedSyncProtocols",
+          "minClientVersion"
+        ],
+        "properties": {
+          "serverVersion": { "type": "string", "description": "Running APP_VERSION." },
+          "minClientVersion": { "type": "string" },
+          "schemaVersion": { "type": "integer" },
+          "supportedApiVersions": { "type": "array", "items": { "type": "integer" } },
+          "supportedSyncProtocols": { "type": "array", "items": { "type": "integer" } }
+        }
+      },
+      "SyncCapabilities": {
+        "allOf": [
+          { "$ref": "#/components/schemas/HubCompatibility" },
+          {
+            "type": "object",
+            "required": [
+              "hubId",
+              "protocolVersion",
+              "pagedSnapshot",
+              "pageSize",
+              "preview",
+              "directoryPaging"
+            ],
+            "properties": {
+              "hubId": { "type": "string", "format": "uuid" },
+              "protocolVersion": { "const": 2 },
+              "pagedSnapshot": { "type": "boolean" },
+              "pageSize": { "type": "integer", "minimum": 1 },
+              "preview": { "type": "boolean" },
+              "directoryPaging": { "type": "boolean" }
+            }
+          }
+        ]
+      },
       "Error": {
         "type": "object",
         "required": ["code", "message", "requestId", "details"],
@@ -307,7 +348,24 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "initialization status"
+            "description": "Public initialization status and compatibility metadata. Does not contain hubId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/HubCompatibility" },
+                    {
+                      "type": "object",
+                      "required": ["initialized", "version"],
+                      "properties": {
+                        "initialized": { "type": "boolean" },
+                        "version": { "type": "string" }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           }
         }
       }
@@ -893,7 +951,7 @@
       "get": {
         "responses": {
           "200": {
-            "description": "TaskDock v2 status"
+            "description": "Authenticated compatibility metadata, hubId and the owner's sync status. oldestCursor is the inclusive resume floor and cursor is the current head."
           }
         }
       }
@@ -906,6 +964,17 @@
       ],
       "get": {
         "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Owner-scoped decimal v2 cursor. Zero is only valid until history expires.",
+            "schema": { "type": "string", "pattern": "^[0-9]+$", "default": "0" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 500 }
+          },
           {
             "name": "maxBytes",
             "in": "query",
@@ -920,7 +989,13 @@
         ],
         "responses": {
           "200": {
-            "description": "TaskDock v2 GET /v2/sync/pull"
+            "description": "Contiguous changes, nextCursor, hasMore and protocolVersion=2. Commit changes and nextCursor atomically."
+          },
+          "410": {
+            "description": "SYNC_CURSOR_EXPIRED with details.scope=sync. A history_expired reason requires a new snapshot preserving pending changes. A cursor_ahead reason requires checking the Hub identity and restore history before resuming.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
           }
         }
       }
@@ -949,7 +1024,10 @@
         "summary": "Discover progressive synchronization support",
         "responses": {
           "200": {
-            "description": "Authenticated capabilities: protocolVersion=2, pagedSnapshot=true, pageSize=200. A legacy Hub may return 404."
+            "description": "Authenticated capabilities for this Hub. Earlier versions may omit fields. A 404 alone cannot establish legacy support.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SyncCapabilities" } }
+            }
           }
         }
       }
@@ -985,7 +1063,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Settings, today time points/placements/tasks and the directory's first 100 folders/tasks; not a complete snapshot."
+            "description": "Partial changes with complete=false, cursor, checkedAt and coverage. coverage identifies parentFolderId, localDate, limit=100 and independent foldersHasMore, tasksHasMore and placementsHasMore flags. Task rows may also include scheduled tasks outside the directory."
           }
         }
       }
@@ -1085,7 +1163,7 @@
             "description": "protocolVersion=2, snapshotId, cursor, page, pageCount, nextPage (null at the end) and changes. Validate the manifest binding before applying; page rows and the next-page checkpoint must commit atomically."
           },
           "410": {
-            "description": "SYNC_CURSOR_EXPIRED: unknown, expired or inaccessible owner-scoped snapshot/page. Rebuild while preserving cache and pending mutations."
+            "description": "SYNC_CURSOR_EXPIRED for unknown, inaccessible or expired pages, including snapshots below the owner history floor. Rebuild while preserving cache and pending mutations."
           },
           "400": {
             "description": "Invalid page index or snapshot UUID."
@@ -1527,7 +1605,7 @@
         }
       ],
       "get": {
-        "description": "Owner-scoped direct children, ordered by status group, numeric rank, kind (folder first), then id. Omit limit for legacy unpaged reads. Cursors are bound to owner, parent and revision; writes expire existing walks.",
+        "description": "Owner-scoped direct children. Folders have no status/lifecycle and come first ordered by rank and id; tasks follow in status groups (IN_PROGRESS → TODO → DONE), then rank and id. Omit limit for legacy unpaged reads. Cursors (d2) are bound to owner, parent and revision; writes expire existing walks. Previous d1 cursors are always rejected with 410 SYNC_CURSOR_EXPIRED even on the same revision, requiring a reload from the first page.",
         "parameters": [
           {
             "name": "parentFolderId",

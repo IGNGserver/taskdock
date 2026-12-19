@@ -8,7 +8,8 @@ COPY docs ./docs
 COPY scripts ./scripts
 COPY assets ./assets
 RUN pnpm install --frozen-lockfile
-RUN pnpm -r --if-present build
+ARG TASKDOCK_VERSION
+RUN TASKDOCK_VERSION="$TASKDOCK_VERSION" pnpm -r --if-present build
 
 FROM node:24.18.0-bookworm-slim AS runtime
 WORKDIR /app

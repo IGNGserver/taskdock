@@ -13,7 +13,7 @@ const cursorSchema = z
     owner: z.string().uuid(),
     parent: z.string().uuid().nullable(),
     revision: z.string().min(1).max(100),
-    group: z.number().int().min(0).max(2),
+    group: z.number().int().min(0).max(3),
     rank: z
       .string()
       .regex(/^\d{1,19}$/)
@@ -28,31 +28,40 @@ export class DirectoryCursorError extends Error {
     super(kind === 'invalid' ? '目录分页游标无效' : '目录已变化，请重新加载后继续');
   }
 }
+/**
+ * Folders are their own leading organization group (0), followed by tasks by
+ * status: IN_PROGRESS=1, TODO=2, DONE=3. Folders therefore sort by rank before
+ * any task and never move between task status groups.
+ */
 export function directoryKey(
   item: TreeItemDto,
 ): Pick<DirectoryCursor, 'group' | 'rank' | 'kind' | 'id'> {
   const row = item.kind === 'FOLDER' ? item.folder : item.task;
-  const status = item.kind === 'FOLDER' ? item.aggregate.status : item.task.status;
   return {
-    group: { IN_PROGRESS: 0, TODO: 1, DONE: 2 }[status],
+    group: item.kind === 'FOLDER' ? 0 : { IN_PROGRESS: 1, TODO: 2, DONE: 3 }[item.task.status],
     rank: row.rank,
     kind: item.kind,
     id: row.id,
   };
 }
 export function encodeDirectoryCursor(value: DirectoryCursor): string {
-  return `d1.${encodeURIComponent(JSON.stringify(value))}`;
+  return `d2.${encodeURIComponent(JSON.stringify(value))}`;
 }
 export function decodeDirectoryCursor(
   token: string | undefined,
   scope: { owner: string; parent: string | null; revision: string },
 ): DirectoryCursor | null {
   if (!token) return null;
+  // The d1 sort-key scheme grouped folders under task status values. Even on
+  // an unchanged account revision it cannot be compared with d2 folder keys,
+  // so always force an explicit first-page reload instead of skipping rows.
+  if (token.startsWith('d1.') && token.length <= 1024) throw new DirectoryCursorError('expired');
   let value: DirectoryCursor;
   try {
-    if (token.length > 1024 || !token.startsWith('d1.')) throw new Error('format');
+    if (token.length > 1024 || !token.startsWith('d2.')) throw new Error('format');
     value = cursorSchema.parse(JSON.parse(decodeURIComponent(token.slice(3))));
-  } catch {
+  } catch (error) {
+    if (error instanceof DirectoryCursorError) throw error;
     throw new DirectoryCursorError('invalid');
   }
   if (value.owner !== scope.owner || value.parent !== scope.parent)

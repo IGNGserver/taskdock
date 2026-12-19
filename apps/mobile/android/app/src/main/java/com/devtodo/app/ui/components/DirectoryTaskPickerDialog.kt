@@ -70,7 +70,7 @@ fun filterMatchingTasks(
  *
  * Aligns with the web AddTaskModal and mobile TreeScreen hierarchy:
  * - Breadcrumb navigation across nested folders
- * - Subfolders display with task count and aggregate status
+ * - Subfolders display with descendant task count only (no folder status)
  * - Tasks in current folder can be checked / multi-selected
  * - Tasks already in schedule are clearly marked and disabled
  * - Full-text and folder-aware search across all tasks
@@ -82,7 +82,7 @@ fun DirectoryTaskPickerDialog(
     title: String,
     allFolders: List<FolderEntity>,
     allTasks: List<TaskEntity>,
-    folderAggregates: Map<String, Pair<TaskStatus, Int>> = emptyMap(),
+    folderAggregates: Map<String, Int> = emptyMap(),
     alreadyScheduledTaskIds: Set<String> = emptySet(),
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit,
@@ -298,7 +298,7 @@ fun DirectoryTaskPickerDialog(
                                     )
                                 }
                                 items(currentSubFolders, key = { "folder-${it.id}" }) { folder ->
-                                    val count = folderAggregates[folder.id]?.second ?: 0
+                                    val count = folderAggregates[folder.id] ?: 0
                                     ExpressiveFolderCard(
                                         folder = folder,
                                         itemCount = count,
@@ -366,7 +366,7 @@ fun DirectoryTaskPickerDialog(
                                     )
                                 }
                                 items(currentSubFolders, key = { "folder-${it.id}" }) { folder ->
-                                    val count = folderAggregates[folder.id]?.second ?: 0
+                                    val count = folderAggregates[folder.id] ?: 0
                                     ExpressiveFolderCard(
                                         folder = folder,
                                         itemCount = count,

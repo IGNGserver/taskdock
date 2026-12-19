@@ -84,6 +84,7 @@ export const folders = pgTable(
       .references(() => users.id),
     parentFolderId: uuid('parent_folder_id'),
     title: varchar('title', { length: 160 }).notNull(),
+    /** Legacy compatibility columns kept in existing schemas; runtime never reads or writes them. */
     status: text('status').notNull().default('TODO'),
     rank: bigint('rank', { mode: 'bigint' }).notNull().default(1024n),
     completedAt: timestamp('completed_at', { withTimezone: true }),
@@ -387,6 +388,13 @@ export const clientMutations = pgTable(
   },
   (table) => [primaryKey({ columns: [table.ownerId, table.clientId, table.mutationId] })],
 );
+
+export const v2SyncHistory = pgTable('v2_sync_history', {
+  ownerId: uuid('owner_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  floorSeq: bigint('floor_seq', { mode: 'bigint' }).notNull(),
+});
 
 export const syncChanges = pgTable(
   'sync_changes',

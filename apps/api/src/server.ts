@@ -27,7 +27,10 @@ import {
   addWorkflowTaskSchema,
   moveWorkflowMembershipSchema,
   uuidSchema,
+  type DirectoryPage,
   type ErrorCode,
+  type FolderAggregateDto,
+  type TreeItemDto,
 } from '@devtodo/contracts';
 import { openDatabase, readDatabaseSettings } from '@devtodo/database';
 import { DomainError } from '@devtodo/domain';
@@ -70,6 +73,8 @@ declare module 'fastify' {
   interface FastifyRequest {
     auth?: { ownerId: string; deviceId: string };
     syncStartedAt?: number;
+    syncHandlerAt?: number;
+    syncSerializedAt?: number;
   }
 }
 
@@ -287,15 +292,32 @@ export async function buildServer(
     )
       request.syncStartedAt = performance.now();
   });
+  app.addHook('preSerialization', async (request, _reply, payload) => {
+    if (request.syncHandlerAt !== undefined) request.syncSerializedAt = performance.now();
+    return payload;
+  });
   app.addHook('onSend', async (request, reply, payload) => {
     if (request.syncStartedAt !== undefined) {
-      const durationMs = performance.now() - request.syncStartedAt;
-      reply.header('Server-Timing', `sync;dur=${durationMs.toFixed(1)}`);
-      reply.header('X-Request-Id', request.id);
+      const end = performance.now();
+      const durationMs = end - request.syncStartedAt;
+      const stages: Record<string, number> = { sync: durationMs };
+      if (request.syncHandlerAt !== undefined && request.syncSerializedAt !== undefined) {
+        stages.prepare = request.syncHandlerAt - request.syncStartedAt;
+        stages.handler = request.syncSerializedAt - request.syncHandlerAt;
+        stages.serialize = end - request.syncSerializedAt;
+      }
+      reply.header(
+        'Server-Timing',
+        Object.entries(stages)
+          .map(([name, ms]) => `${name};dur=${ms.toFixed(1)}`)
+          .join(', '),
+      );
       request.log.info({
         event: 'sync.response',
+        requestId: reply.getHeader('X-Request-Id'),
         route: request.routeOptions.url,
         durationMs,
+        stages,
         bytes: typeof payload === 'string' ? Buffer.byteLength(payload) : undefined,
         status: reply.statusCode,
       });
@@ -320,6 +342,7 @@ export async function buildServer(
   await app.register(cookie);
   await app.register(cors, {
     credentials: true,
+    exposedHeaders: ['X-Request-Id', 'X-TaskDock-Version', 'Server-Timing'],
     origin: (origin, callback) => {
       if (!origin || nativeOrigins.includes(origin)) callback(null, true);
       else callback(null, false);
@@ -390,6 +413,8 @@ export async function buildServer(
     const requestId = validRequestId(request.headers['x-request-id']) ?? request.id;
     reply.header('X-Request-Id', requestId);
     reply.header('X-TaskDock-Version', config.appVersion);
+    if (/^\/(?:version|api\/v1\/bootstrap\/status)(?:\?|$)/.test(request.url))
+      reply.header('Cache-Control', 'no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     reply.header('X-Frame-Options', 'DENY');
@@ -438,7 +463,15 @@ export async function buildServer(
       cache: cache.enabled ? (cacheOk ? 'ok' : 'degraded') : 'disabled',
     };
   });
+  const compatibility = {
+    serverVersion: config.appVersion,
+    schemaVersion: 2,
+    supportedApiVersions: [2],
+    supportedSyncProtocols: [2],
+    minClientVersion: '2.0.0',
+  };
   app.get('/version', async () => ({
+    ...compatibility,
     appVersion: config.appVersion,
     commitSha: process.env['COMMIT_SHA'] ?? 'local',
     buildTime: process.env['BUILD_TIME'] ?? null,
@@ -449,6 +482,8 @@ export async function buildServer(
     async (api) => {
       api.get('/bootstrap/status', async () => ({
         initialized: await store.hasOwner(),
+        version: config.appVersion,
+        ...compatibility,
       }));
 
       api.post('/bootstrap', async (request, reply) => {
@@ -1051,7 +1086,7 @@ export async function buildServer(
   );
 
   const tree = treeStoreFor(store, cache);
-  registerV2Routes(app, auth, tree, mcpOAuth);
+  registerV2Routes(app, auth, tree, mcpOAuth, { ...compatibility, hubId });
   if (config.mcpEnabled) {
     registerMcpRoutes(app, {
       config,
@@ -1109,11 +1144,56 @@ export async function buildServer(
   return { app, store, config };
 }
 
+/** Released clients still decode a required `FolderAggregateDto.status`
+ * (Android) or group folders by the folder status field (Web). Keep that
+ * read-only derived projection only for legacy requests that do not announce
+ * the stateless folder model; canonical API responses never include folder
+ * lifecycle fields. New Android/Web send the header, while direct API clients
+ * and tests receive the canonical shape. */
+function legacyAndroidFolderStatus(request: FastifyRequest): boolean {
+  const platformHeader = request.headers['x-client-platform'];
+  const modelHeader = request.headers['x-taskdock-folder-model'];
+  const platform = Array.isArray(platformHeader) ? platformHeader[0] : platformHeader;
+  const model = Array.isArray(modelHeader) ? modelHeader[0] : modelHeader;
+  if (model === 'stateless-v1') return false;
+  if (platform?.toLowerCase() === 'android') return true;
+  // Old browser builds fetch with browser metadata and without the new model
+  // header; direct API clients do not send sec-fetch-mode.
+  return typeof request.headers['sec-fetch-mode'] === 'string';
+}
+function legacyFolderStatus(aggregate: FolderAggregateDto): 'TODO' | 'IN_PROGRESS' | 'DONE' {
+  if (aggregate.totalCount === 0 || aggregate.todoCount === aggregate.totalCount) return 'TODO';
+  if (aggregate.doneCount === aggregate.totalCount) return 'DONE';
+  return 'IN_PROGRESS';
+}
+function withLegacyAndroidFolderStatus(page: DirectoryPage): DirectoryPage {
+  return {
+    ...page,
+    items: page.items.map((item): TreeItemDto => {
+      if (item.kind !== 'FOLDER') return item;
+      const status = legacyFolderStatus(item.aggregate);
+      return {
+        ...item,
+        folder: { ...item.folder, status, completedAt: null },
+        aggregate: { ...item.aggregate, status },
+      } as unknown as TreeItemDto;
+    }),
+  };
+}
+
 function registerV2Routes(
   app: FastifyInstance,
   auth: AuthService,
   tree: V2TreeStore,
   mcpOAuth: McpOAuthService,
+  compatibility: {
+    serverVersion: string;
+    minClientVersion: string;
+    schemaVersion: number;
+    supportedApiVersions: number[];
+    supportedSyncProtocols: number[];
+    hubId: string;
+  },
 ): void {
   app.register(
     async (api) => {
@@ -1132,7 +1212,9 @@ function registerV2Routes(
         if (
           request.auth &&
           !request.url.startsWith('/api/v2/sync/') &&
-          !(request.method === 'GET' && /^\/api\/v2\/today(?:\?.*)?$/.test(request.url)) &&
+          !(
+            request.method === 'GET' && /^\/api\/v2\/(?:today|status)(?:\?.*)?$/.test(request.url)
+          ) &&
           !(
             request.method === 'GET' &&
             /^\/api\/v2\/(?:tree\/children|folders|folders\/[^/?]+\/path)(?:\?.*)?$/.test(
@@ -1146,14 +1228,11 @@ function registerV2Routes(
           )
         )
           await tree.prepare?.(request.auth.ownerId);
+        if (request.syncStartedAt !== undefined) request.syncHandlerAt = performance.now();
       });
 
       api.get('/status', async (request) => ({
-        serverVersion: '2.0.0',
-        schemaVersion: 2,
-        supportedApiVersions: [2],
-        supportedSyncProtocols: [2],
-        minClientVersion: '2.0.0',
+        ...compatibility,
         sync: await tree.status(request.auth!.ownerId),
       }));
       api.get(
@@ -1184,7 +1263,7 @@ function registerV2Routes(
           })
           .refine((value) => !value.cursor || value.limit !== undefined, '分页游标必须指定 limit')
           .parse(request.query);
-        return directories.children(
+        const page = await directories.children(
           request.auth!.ownerId,
           query.parentFolderId === undefined || query.parentFolderId === 'root'
             ? null
@@ -1192,6 +1271,7 @@ function registerV2Routes(
           query.limit,
           query.cursor,
         );
+        return legacyAndroidFolderStatus(request) ? withLegacyAndroidFolderStatus(page) : page;
       });
       api.get('/folders/:id', async (request) =>
         tree.getFolder(request.auth!.ownerId, paramId(request)),
@@ -1217,12 +1297,23 @@ function registerV2Routes(
           {
             parentFolderId: body.parentFolderId,
             title: body.title,
-            ...(body.status !== undefined ? { status: body.status } : {}),
           },
         );
         return reply.code(201).send(result);
       });
       api.patch('/folders/:id', async (request) => {
+        const legacyStatus =
+          typeof request.body === 'object' &&
+          request.body !== null &&
+          !Array.isArray(request.body) &&
+          'status' in request.body;
+        const rawStatus =
+          legacyStatus &&
+          typeof request.body === 'object' &&
+          request.body !== null &&
+          !Array.isArray(request.body)
+            ? (request.body as Record<string, unknown>)['status']
+            : undefined;
         const body = updateFolderSchema.parse(request.body);
         const meta = mutationMeta(request);
         return runV2Mutation(
@@ -1232,10 +1323,11 @@ function registerV2Routes(
           'folder.update',
           paramId(request),
           body.baseVersion,
-          {
-            ...(body.title !== undefined ? { title: body.title } : {}),
-            ...(body.status !== undefined ? { status: body.status } : {}),
-          },
+          body.title !== undefined
+            ? { title: body.title }
+            : legacyStatus
+              ? { status: rawStatus }
+              : {},
         );
       });
       api.post('/tree/items/move', async (request) => {
@@ -1831,9 +1923,12 @@ function registerV2Routes(
       );
 
       api.get('/sync/capabilities', async () => ({
+        ...compatibility,
         protocolVersion: 2,
         pagedSnapshot: true,
         pageSize: 200,
+        preview: true,
+        directoryPaging: true,
       }));
       api.get('/sync/preview', async (request) => {
         const query = z

@@ -25,6 +25,8 @@ data class WidgetTask(
     val title: String,
     val status: TaskStatus,
     val folderTitle: String? = null,
+    val scope: String = "",
+    val version: Long = 0,
 ) {
     val isDone: Boolean get() = status == TaskStatus.DONE
     val isInProgress: Boolean get() = status == TaskStatus.IN_PROGRESS
@@ -85,6 +87,7 @@ internal data class WidgetSession(
     val timezone: TimeZone,
     val today: String,
     val foldersById: Map<String, FolderEntity>,
+    val scope: String,
 )
 
 class WidgetRepository(context: Context) {
@@ -95,7 +98,7 @@ class WidgetRepository(context: Context) {
             ?: return@withContext TodayWidgetState(signedIn = false)
         val rows = session.db.placementDao().scheduledTasks(session.ownerId, session.today)
         val placed = rows.map { row ->
-            row.toWidgetTask(session.foldersById, session.auth.widgetHideTitles)
+            row.toWidgetTask(session.foldersById, session.auth.widgetHideTitles, session.scope)
         }
         // Keep the user's placement order inside each status group instead of
         // re-sorting titles alphabetically.
@@ -133,11 +136,11 @@ class WidgetRepository(context: Context) {
             signedIn = true,
             total = session.db.taskDao().countOpenTasks(session.ownerId),
             tasks = session.db.taskDao().getOpenTasks(session.ownerId, WIDGET_ROW_LIMIT)
-                .map { it.toWidgetTask(session.foldersById, session.auth.widgetHideTitles) },
+                .map { it.toWidgetTask(session.foldersById, session.auth.widgetHideTitles, session.scope) },
             recentDone = session.db.taskDao()
                 .getRecentlyCompleted(session.ownerId, recentSince, 1)
                 .firstOrNull()
-                ?.toWidgetTask(session.foldersById, session.auth.widgetHideTitles),
+                ?.toWidgetTask(session.foldersById, session.auth.widgetHideTitles, session.scope),
             pendingSync = session.db.outboxDao().countPending(session.ownerId) > 0,
         )
     }
@@ -147,14 +150,14 @@ class WidgetRepository(context: Context) {
             ?: return@withContext NextWidgetState(signedIn = false)
         val todayRows = session.db.placementDao().scheduledTasks(session.ownerId, session.today)
         val todayTasks = todayRows.map { row ->
-            row.toWidgetTask(session.foldersById, session.auth.widgetHideTitles)
+            row.toWidgetTask(session.foldersById, session.auth.widgetHideTitles, session.scope)
         }
         val todayTask = todayTasks.firstOrNull { it.isInProgress }
             ?: todayTasks.firstOrNull { it.status == TaskStatus.TODO }
         val fallback = if (todayTask == null) {
             session.db.taskDao().getOpenTasks(session.ownerId, 1)
                 .firstOrNull()
-                ?.toWidgetTask(session.foldersById, session.auth.widgetHideTitles)
+                ?.toWidgetTask(session.foldersById, session.auth.widgetHideTitles, session.scope)
         } else {
             null
         }
@@ -186,7 +189,7 @@ class WidgetRepository(context: Context) {
             folderTitle = title,
             total = session.db.taskDao().countOpenTasksInFolder(session.ownerId, folderId),
             tasks = session.db.taskDao().getOpenTasksInFolder(session.ownerId, folderId, WIDGET_ROW_LIMIT)
-                .map { it.toWidgetTask(session.foldersById, session.auth.widgetHideTitles) },
+                .map { it.toWidgetTask(session.foldersById, session.auth.widgetHideTitles, session.scope) },
             pendingSync = session.db.outboxDao().countPending(session.ownerId) > 0,
         )
     }
@@ -225,6 +228,7 @@ class WidgetRepository(context: Context) {
         val auth = SecureAuthManager(appContext)
         if (!auth.isLoggedIn) return@runCatching null
         val ownerId = auth.ownerId?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val key = auth.sessionKey
         val db = auth.scopedDatabase()
         val settings = db.settingsDao().getSettings(ownerId)
         val timezone = runCatching {
@@ -235,7 +239,8 @@ class WidgetRepository(context: Context) {
         val folders = db.folderDao().getAll(ownerId)
             .filter { it.deletedAt == null && it.archivedAt == null }
             .associateBy { it.id }
-        WidgetSession(auth, db, ownerId, timezone, today, folders)
+        if (key != auth.sessionKey) return@runCatching null
+        WidgetSession(auth, db, ownerId, timezone, today, folders, syncScope(key))
     }.getOrNull()
 
     private fun folderPath(folder: FolderEntity, byId: Map<String, FolderEntity>): String {
@@ -255,14 +260,18 @@ class WidgetRepository(context: Context) {
     private fun com.devtodo.app.data.local.ScheduledTaskRow.toWidgetTask(
         foldersById: Map<String, FolderEntity>,
         hideTitles: Boolean,
-    ): WidgetTask = task.toWidgetTask(foldersById, hideTitles)
+        scope: String,
+    ): WidgetTask = task.toWidgetTask(foldersById, hideTitles, scope)
 
     private fun TaskEntity.toWidgetTask(
         foldersById: Map<String, FolderEntity>,
         hideTitles: Boolean,
+        scope: String,
     ): WidgetTask =
         WidgetTask(
             id = id,
+            scope = scope,
+            version = version,
             title = if (hideTitles) "已隐藏任务" else title,
             status = status,
             folderTitle = parentFolderId?.let { foldersById[it]?.title },

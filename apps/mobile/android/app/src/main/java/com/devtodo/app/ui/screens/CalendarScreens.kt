@@ -213,7 +213,7 @@ fun CalendarScreen(
                         item(key = "calendar-empty") {
                             EmptyState(
                                 icon = Icons.Default.CalendarMonth,
-                                title = "这个月还没有日期安排",
+                                title = "本机这个月还没有日期安排",
                                 description = "点击任意日期查看当天安排，或从底部记下一件事。",
                             )
                         }
@@ -459,7 +459,7 @@ fun DayScheduleScreen(
                 item(key = "day-empty") {
                     EmptyState(
                         icon = Icons.Default.CalendarToday,
-                        title = "这一天还没有安排",
+                        title = "本机这一天还没有安排",
                         description = "记下一件事，或从已有任务中选择。",
                         action = {
                             FilledTonalButton(onClick = ::openPicker, shape = TaskDockShapes.FullPill) {
@@ -585,7 +585,7 @@ private fun DaySummaryCard(localDate: String, count: Int, timezone: String, onAd
         ) {
             Column(Modifier.weight(1f)) {
                 Text(formatLocalDate(localDate, timezone), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                Text(if (count == 0) "还没有任务安排" else "$count 个任务安排", color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text(if (count == 0) "本机还没有任务安排" else "$count 个任务安排", color = MaterialTheme.colorScheme.onPrimaryContainer)
             }
             FilledTonalButton(onClick = onAdd, shape = TaskDockShapes.FullPill) {
                 Icon(Icons.Default.Add, null)
@@ -655,7 +655,7 @@ fun EventsScreen(
                         item(key = "events-empty") {
                             EmptyState(
                                 icon = Icons.Default.Event,
-                                title = "还没有事件",
+                                title = "本机还没有事件",
                                 description = "创建一个里程碑，再把已有任务加入其中。",
                                 action = {
                                     FilledTonalButton(onClick = { showCreate = true }, shape = TaskDockShapes.FullPill) {
@@ -888,7 +888,7 @@ fun EventDetailScreen(
                 item(key = "event-empty") {
                     EmptyState(
                         icon = Icons.Default.Event,
-                        title = "事件中还没有任务",
+                        title = "本机事件中还没有任务",
                         description = "从已有任务中挑选，或用底部按钮新建任务。",
                         action = {
                             FilledTonalButton(onClick = { showPicker = true }, shape = TaskDockShapes.FullPill) {
@@ -1202,7 +1202,7 @@ private fun PlacementTargetDialog(
                         Text(formatLocalDate(date, timezone))
                     }
                 } else if (events.isEmpty()) {
-                    Text("暂无其他事件，请先创建事件。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("本机暂无其他事件，请先创建事件。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedButton(
                         onClick = { showCreateEvent = true },
                         modifier = Modifier.fillMaxWidth(),
