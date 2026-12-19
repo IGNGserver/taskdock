@@ -86,16 +86,16 @@ website/
 
 站点上的产品事实与出处（改文案前先核对产品仓库当前版本）：
 
-| 站点内容                                                                                     | 产品仓库出处                                                                                                  |
-| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| 目录树、日期与时间点、流程、执行步骤四个维度；文件夹独立三态与后代进度统计；一个任务多处安排 | `packages/database/migrations/0013_folder_status.sql`、`packages/domain/src/index.ts`、`docs/ARCHITECTURE.md` |
-| 顺延只复制未完成的安排、可撤销、离线拒绝；事件到达不改任务                                   | `docs/API.md`、`docs/ARCHITECTURE.md`                                                                         |
-| 整树删除先预览计数与确认 token，离线拒绝                                                     | `apps/api/src/tree-store.ts`（`previewDelete`/`deleteTree`）、`apps/web/src/TreePage.tsx`                     |
-| 先读本地、待同步队列、按顺序推送、冲突保留双方、WebSocket 只发信号                           | `docs/SYNC_PROTOCOL.md`                                                                                       |
-| Docker 部署步骤、`.env` 变量、端口 48731、默认只绑 127.0.0.1、Owner 初始化、升级与回滚       | `README.md`、`docs/DEPLOYMENT.md`、`compose.yaml`                                                             |
-| PWA 安装与离线打开需要 HTTPS                                                                 | `docs/DEPLOYMENT.md`                                                                                          |
-| 命令面板（⌘K / Ctrl K）、移动端右滑切换完成状态与左滑菜单、三态状态圆圈                      | `apps/web/src/App.tsx`、`CHANGELOG.md`（rc.24、rc.28）                                                        |
-| 版本规则（预发布默认、`latest` 只指向正式版）                                                | `README.md`、`docs/RELEASING.md`                                                                              |
+| 站点内容                                                                                                                 | 产品仓库出处                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| 目录树、日期与时间点、流程、执行步骤四个维度；文件夹只组织任务、无独立状态，任务三态与后代任务进度统计；一个任务多处安排 | `apps/api/src/directory-reads.ts`、`apps/api/src/sql-statements.ts`、`packages/domain/src/index.ts`、`docs/ARCHITECTURE.md` |
+| 顺延只复制未完成的安排、可撤销、离线拒绝；事件到达不改任务                                                               | `docs/API.md`、`docs/ARCHITECTURE.md`                                                                                       |
+| 整树删除先预览计数与确认 token，离线拒绝                                                                                 | `apps/api/src/tree-store.ts`（`previewDelete`/`deleteTree`）、`apps/web/src/TreePage.tsx`                                   |
+| 先读本地、待同步队列、按顺序推送、冲突保留双方、WebSocket 只发信号                                                       | `docs/SYNC_PROTOCOL.md`                                                                                                     |
+| Docker 部署步骤、`.env` 变量、端口 48731、默认只绑 127.0.0.1、Owner 初始化、升级与回滚                                   | `README.md`、`docs/DEPLOYMENT.md`、`compose.yaml`                                                                           |
+| PWA 安装与离线打开需要 HTTPS                                                                                             | `docs/DEPLOYMENT.md`                                                                                                        |
+| 命令面板（⌘K / Ctrl K）、移动端右滑切换完成状态与左滑菜单、三态状态圆圈                                                  | `apps/web/src/App.tsx`、`CHANGELOG.md`（rc.24、rc.28）                                                                      |
+| 版本规则（预发布默认、`latest` 只指向正式版）                                                                            | `README.md`、`docs/RELEASING.md`                                                                                            |
 
 ## 维护
 

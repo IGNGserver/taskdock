@@ -15,6 +15,7 @@ import {
   deriveFolderAggregates,
   isValidIanaTimezone,
   planSiblingRankMove,
+  sortTreeItems,
   validateLocalDate,
 } from '@devtodo/domain';
 import { ApiError } from './api.js';
@@ -47,6 +48,26 @@ interface OfflineResult {
 
 let activeContext: LocalContext | null = null;
 let cacheGeneration = 0;
+
+/** Legacy cached folders may still carry removed lifecycle fields. */
+function cleanFolder(folder: LocalFolder): LocalFolder {
+  const next = { ...folder } as LocalFolder & Record<string, unknown>;
+  delete next['status'];
+  delete next['completedAt'];
+  return next;
+}
+function cleanAggregate<
+  T extends { todoCount: number; inProgressCount: number; doneCount: number; totalCount: number },
+>(
+  aggregate: T,
+): { todoCount: number; inProgressCount: number; doneCount: number; totalCount: number } {
+  return {
+    todoCount: aggregate.todoCount,
+    inProgressCount: aggregate.inProgressCount,
+    doneCount: aggregate.doneCount,
+    totalCount: aggregate.totalCount,
+  };
+}
 
 function directoryPageKey(path: string): string | undefined {
   const [pathname, query] = path.split('?');
@@ -149,7 +170,7 @@ export async function cacheResponse(
         throw new SupersededRead('本地数据已更新');
       await cacheResponseInTransaction(context.db, path, value);
       for (const item of await context.db.outbox.toArray())
-        if (item.afterImage) await replayV2Image(context.db, item.afterImage);
+        if (item.afterImage) await replayV2Image(context.db, item.afterImage, item);
       const [pathname, query = ''] = path.split('?');
       const date = new URLSearchParams(query).get('localDate');
       const directoryKey = directoryPageKey(path.replace(/^\/v2/, ''));
@@ -162,6 +183,15 @@ export async function cacheResponse(
         const page = directoryKey
           ? {
               ...value,
+              items: (value['items'] as TreeItemDto[]).map((item) =>
+                item.kind === 'FOLDER'
+                  ? {
+                      ...item,
+                      folder: cleanFolder(item.folder),
+                      aggregate: cleanAggregate(item.aggregate),
+                    }
+                  : item,
+              ),
               parentFolderId: parent === 'root' ? null : parent,
               nextCursor: value['nextCursor'] ?? null,
             }
@@ -294,6 +324,9 @@ export async function readCachedV2(path: string): Promise<unknown | undefined> {
     if (!complete || (await context.db.syncMeta.get('v2:bootstrap'))) {
       const pageKey = directoryPageKey(path);
       if (pageKey) {
+        // A cached d1 continuation belongs to the old folder sort order.
+        // Let the Hub expire it even if an exact page is still on disk.
+        if (/^(?:local\.)?d1\./.test(params.get('cursor') ?? '')) return undefined;
         const stored = await context.db.syncMeta.get(pageKey);
         if (!stored) return undefined;
         const { page } = JSON.parse(stored.value) as {
@@ -316,11 +349,8 @@ export async function readCachedV2(path: string): Promise<unknown | undefined> {
             item.kind === 'FOLDER'
               ? {
                   ...item,
-                  folder: row as LocalFolder,
-                  aggregate: {
-                    ...item.aggregate,
-                    status: (row as LocalFolder).status ?? item.aggregate.status,
-                  },
+                  folder: cleanFolder(row as LocalFolder),
+                  aggregate: cleanAggregate(item.aggregate),
                 }
               : { ...item, task: row as LocalTreeTask },
           );
@@ -1075,56 +1105,34 @@ async function applyOfflineV2Write(
       body['parentFolderId'] === null ? null : requiredString(body['parentFolderId']);
     if (parentFolderId) await folder(parentFolderId);
     const title = boundedTrimmedString(body['title'], 160, '文件夹名称无效');
-    const nextStatus =
-      body['status'] === 'TODO' || body['status'] === 'IN_PROGRESS' || body['status'] === 'DONE'
-        ? body['status']
-        : 'TODO';
     const folders = await db.folders.toArray();
     const created: LocalFolder = {
       id,
       parentFolderId,
       title,
-      status: nextStatus,
-      completedAt: nextStatus === 'DONE' ? now : null,
       rank: nextRank(folders.filter((candidate) => candidate.parentFolderId === parentFolderId)),
       version: 1,
       createdAt: now,
       updatedAt: now,
       pendingSync: true,
     };
-    return enqueueV2(
-      'folder.create',
-      id,
-      null,
-      {
-        parentFolderId,
-        title,
-        ...(body['status'] !== undefined ? { status: nextStatus } : {}),
-      },
-      async () => {
-        await db.folders.put(created);
-        return created;
-      },
-    );
+    return enqueueV2('folder.create', id, null, { parentFolderId, title }, async () => {
+      await db.folders.put(created);
+      return created;
+    });
   }
 
   const folderUpdate = /^\/folders\/([^/]+)$/.exec(path);
   if (method === 'PATCH' && folderUpdate) {
-    const current = await folder(folderUpdate[1]!);
+    const current = cleanFolder(await folder(folderUpdate[1]!));
+    if (body['title'] === undefined) {
+      if (body['status'] !== undefined) return { value: current };
+      throw new Error('文件夹更新内容无效');
+    }
     assertBaseVersion(current.version, baseVersion);
-    const currentStatus = current.status ?? 'TODO';
-    const nextStatus =
-      body['status'] === 'TODO' || body['status'] === 'IN_PROGRESS' || body['status'] === 'DONE'
-        ? body['status']
-        : currentStatus;
     const next: LocalFolder = {
       ...current,
-      title:
-        body['title'] === undefined
-          ? current.title
-          : boundedTrimmedString(body['title'], 160, '文件夹名称无效'),
-      status: nextStatus,
-      completedAt: nextStatus === 'DONE' ? (current.completedAt ?? timestamp()) : null,
+      title: boundedTrimmedString(body['title'], 160, '文件夹名称无效'),
       version: current.version + 1,
       updatedAt: timestamp(),
       pendingSync: true,
@@ -1133,10 +1141,7 @@ async function applyOfflineV2Write(
       'folder.update',
       current.id,
       current.version,
-      {
-        ...(body['title'] !== undefined ? { title: next.title } : {}),
-        ...(body['status'] !== undefined ? { status: next.status } : {}),
-      },
+      { title: next.title },
       async () => {
         await db.folders.put(next);
         return next;
@@ -1164,25 +1169,35 @@ async function applyOfflineV2Write(
       isRecord(body['after']) && typeof body['after']['id'] === 'string'
         ? body['after']['id']
         : null;
-    const expectedStatus = body['expectedStatus'];
-    if (expectedStatus !== 'TODO' && expectedStatus !== 'IN_PROGRESS' && expectedStatus !== 'DONE')
-      throw new Error('目录状态无效');
-    const folderCandidates = (await db.folders.toArray()).filter(
-      (candidate) =>
-        candidate.parentFolderId === targetParent &&
-        candidate.id !== id &&
-        !candidate.deletedAt &&
-        (candidate.status ?? 'TODO') === expectedStatus,
-    );
-    const taskCandidates = (await db.tasks.toArray())
-      .map((candidate) => candidate as LocalTreeTask)
-      .filter(
-        (candidate) =>
-          candidate.parentFolderId === targetParent &&
-          candidate.id !== id &&
-          !candidate.deletedAt &&
-          candidate.status === expectedStatus,
-      );
+    const rawExpectedStatus = body['expectedStatus'];
+    const expectedStatus =
+      rawExpectedStatus === 'TODO' ||
+      rawExpectedStatus === 'IN_PROGRESS' ||
+      rawExpectedStatus === 'DONE'
+        ? rawExpectedStatus
+        : undefined;
+    if (kind === 'TASK' && expectedStatus === undefined) throw new Error('任务状态无效');
+    const folderCandidates =
+      kind === 'FOLDER'
+        ? (await db.folders.toArray()).filter(
+            (candidate) =>
+              candidate.parentFolderId === targetParent &&
+              candidate.id !== id &&
+              !candidate.deletedAt,
+          )
+        : [];
+    const taskCandidates =
+      kind === 'TASK'
+        ? (await db.tasks.toArray())
+            .map((candidate) => candidate as LocalTreeTask)
+            .filter(
+              (candidate) =>
+                candidate.parentFolderId === targetParent &&
+                candidate.id !== id &&
+                !candidate.deletedAt &&
+                candidate.status === expectedStatus,
+            )
+        : [];
     const ordered = [
       ...folderCandidates.map((row) => ({ id: row.id, rank: row.rank, kind: 'FOLDER' as const })),
       ...taskCandidates.map((row) => ({ id: row.id, rank: row.rank, kind: 'TASK' as const })),
@@ -1212,11 +1227,17 @@ async function applyOfflineV2Write(
       .filter((row) => kindById.get(row.id) === 'FOLDER')
       .map((row) => row.id);
     const taskIds = changed.filter((row) => kindById.get(row.id) === 'TASK').map((row) => row.id);
+    const commandPayload: Record<string, unknown> = {
+      ...payload,
+      item: { kind, id },
+      parentFolderId: targetParent,
+    };
+    if (kind === 'FOLDER') delete commandPayload['expectedStatus'];
     return enqueueV2(
       'tree.move',
       id,
       current.version,
-      { ...payload, item: { kind, id }, parentFolderId: targetParent },
+      commandPayload,
       async () => {
         for (const row of changed) {
           if (kindById.get(row.id) === 'FOLDER') await db.folders.put(row as LocalFolder);
@@ -2454,7 +2475,7 @@ async function cacheV2ResponseInTransaction(
     for (const item of items) {
       if (!isRecord(item)) continue;
       if (item['kind'] === 'FOLDER' && isRecord(item['folder']))
-        await putCurrent(db.folders, item['folder'] as unknown as LocalFolder);
+        await putCurrent(db.folders, cleanFolder(item['folder'] as unknown as LocalFolder));
       else if (item['kind'] === 'TASK' && isRecord(item['task']))
         await putCurrent(db.tasks, item['task'] as unknown as LocalTreeTask);
       else if (typeof item['taskId'] === 'string' && typeof item['timePointId'] === 'string') {
@@ -2469,7 +2490,7 @@ async function cacheV2ResponseInTransaction(
         typeof item['title'] === 'string' &&
         typeof item['rank'] === 'string'
       )
-        await putCurrent(db.folders, item as unknown as LocalFolder);
+        await putCurrent(db.folders, cleanFolder(item as unknown as LocalFolder));
       else if (
         typeof item['parentFolderId'] !== 'undefined' &&
         typeof item['status'] === 'string' &&
@@ -2481,7 +2502,7 @@ async function cacheV2ResponseInTransaction(
         typeof item['title'] === 'string' &&
         typeof item['rank'] === 'string'
       )
-        await putCurrent(db.folders, item as unknown as LocalFolder);
+        await putCurrent(db.folders, cleanFolder(item as unknown as LocalFolder));
       else if (typeof item['workflowId'] === 'string' && typeof item['taskId'] === 'string')
         await putCurrent(
           db.workflowTaskMemberships,
@@ -2503,7 +2524,7 @@ async function cacheV2ResponseInTransaction(
   if (Array.isArray(value['placements']))
     for (const placement of value['placements']) await putCurrent(db.placements, placement);
   if (isRecord(value['folder']))
-    await putCurrent(db.folders, value['folder'] as unknown as LocalFolder);
+    await putCurrent(db.folders, cleanFolder(value['folder'] as unknown as LocalFolder));
   if (isRecord(value['placement']))
     await putCurrent(db.placements, value['placement'] as unknown as LocalPlacement);
   if (isRecord(value['workflow']))
@@ -2523,7 +2544,7 @@ async function cacheV2ResponseInTransaction(
     typeof value['parentFolderId'] !== 'undefined' &&
     typeof value['title'] === 'string'
   )
-    await putCurrent(db.folders, value as unknown as LocalFolder);
+    await putCurrent(db.folders, cleanFolder(value as unknown as LocalFolder));
   else if (
     typeof value['id'] === 'string' &&
     typeof value['parentFolderId'] !== 'undefined' &&
@@ -2534,7 +2555,9 @@ async function cacheV2ResponseInTransaction(
 }
 
 async function putV2Snapshot(db: DevTodoDatabase, value: Record<string, unknown>): Promise<void> {
-  const folders = Array.isArray(value['folders']) ? (value['folders'] as LocalFolder[]) : [];
+  const folders = Array.isArray(value['folders'])
+    ? (value['folders'] as LocalFolder[]).map(cleanFolder)
+    : [];
   const tasks = Array.isArray(value['tasks']) ? (value['tasks'] as LocalTreeTask[]) : [];
   const notes = Array.isArray(value['notes']) ? (value['notes'] as LocalNote[]) : [];
   const taskSteps = Array.isArray(value['taskSteps'])
@@ -2801,7 +2824,10 @@ async function readV2LocalInTransaction(
   const folderById = new Map(folders.map((folder) => [folder.id, folder]));
   const taskById = new Map(tasks.map((task) => [task.id, task]));
   if (pathname === '/folders')
-    return { items: sortByRank(folders.filter(visibleFolder)), nextCursor: null };
+    return {
+      items: sortByRank(folders.filter(visibleFolder).map(cleanFolder)),
+      nextCursor: null,
+    };
   const folderPath = /^\/folders\/([^/]+)\/path$/.exec(pathname);
   if (folderPath) {
     const pathItems: Array<{ id: string; title: string }> = [];
@@ -2827,8 +2853,8 @@ async function readV2LocalInTransaction(
     const items = [
       ...childFolders.map((folder) => ({
         kind: 'FOLDER' as const,
-        folder,
-        aggregate: aggregates.get(folder.id)!,
+        folder: cleanFolder(folder),
+        aggregate: cleanAggregate(aggregates.get(folder.id)!),
       })),
       ...tasks
         .filter((task) => visibleTask(task) && task.parentFolderId === parentFolderId)
@@ -2872,12 +2898,7 @@ async function readV2LocalInTransaction(
       return { ...page, nextCursor: page.nextCursor ? `local.${page.nextCursor}` : null };
     }
     return {
-      items: items.sort((left, right) =>
-        BigInt(left.kind === 'FOLDER' ? left.folder.rank : left.task.rank) <
-        BigInt(right.kind === 'FOLDER' ? right.folder.rank : right.task.rank)
-          ? -1
-          : 1,
-      ),
+      items: sortTreeItems(items as TreeItemDto[]),
       parentFolderId,
     };
   }

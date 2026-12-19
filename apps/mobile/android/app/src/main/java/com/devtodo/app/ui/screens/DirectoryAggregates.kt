@@ -2,16 +2,13 @@ package com.devtodo.app.ui.screens
 
 import com.devtodo.app.data.local.FolderEntity
 import com.devtodo.app.data.local.TaskLocation
-import com.devtodo.app.data.model.TaskStatus
 
 /** One background pass over lightweight projections, not a full tree per row. */
-fun directoryAggregates(folders: List<FolderEntity>, tasks: List<TaskLocation>): Map<String, Pair<TaskStatus, Int>> {
+fun directoryAggregates(folders: List<FolderEntity>, tasks: List<TaskLocation>): Map<String, Int> {
     val active = folders.filter { it.archivedAt == null && it.deletedAt == null }.associateBy { it.id }
-    val counts = active.keys.associateWith { IntArray(3) }.toMutableMap()
+    val counts = active.keys.associateWith { 0 }.toMutableMap()
     tasks.forEach { task ->
-        counts[task.parentFolderId]?.let { value ->
-            value[0]++; if (task.status == TaskStatus.TODO) value[1]++; if (task.status == TaskStatus.DONE) value[2]++
-        }
+        task.parentFolderId?.let { parent -> counts[parent]?.let { counts[parent] = it + 1 } }
     }
     val remainingChildren = active.keys.associateWith { 0 }.toMutableMap()
     active.values.forEach { folder -> folder.parentFolderId?.let { parent ->
@@ -23,9 +20,8 @@ fun directoryAggregates(folders: List<FolderEntity>, tasks: List<TaskLocation>):
         val id = queue.removeFirst()
         processed += id
         active[id]?.parentFolderId?.let { parent ->
-            counts[parent]?.let { destination ->
-                val source = counts.getValue(id)
-                for (i in 0..2) destination[i] += source[i]
+            if (parent in counts && parent in active) {
+                counts[parent] = counts.getValue(parent) + counts.getValue(id)
                 val remaining = remainingChildren.getValue(parent) - 1
                 remainingChildren[parent] = remaining
                 if (remaining == 0) queue.add(parent)
@@ -42,12 +38,8 @@ fun directoryAggregates(folders: List<FolderEntity>, tasks: List<TaskLocation>):
             component += id
             id = active[id]?.parentFolderId
         }
-        val sum = IntArray(3)
-        component.forEach { member -> for (i in 0..2) sum[i] += counts.getValue(member)[i] }
-        component.forEach { counts[it] = sum.copyOf() }
+        val sum = component.sumOf { counts.getValue(it) }
+        component.forEach { counts[it] = sum }
     }
-    return active.mapValues { (id, folder) ->
-        val value = counts[id] ?: IntArray(3)
-        folder.status to value[0]
-    }
+    return active.mapValues { (id, _) -> counts[id] ?: 0 }
 }

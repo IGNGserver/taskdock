@@ -59,8 +59,38 @@ class SyncEngineTest {
 
     private fun directory(id: String, cursor: String? = null) = """{"parentFolderId":null,"items":[{"kind":"TASK","task":{"id":"$id","referenceId":"TEST-1","title":"$id","rank":"1024","version":1}}],"nextCursor":${cursor?.let { JsonPrimitive(it).toString() } ?: "null"}}"""
 
+    @Test fun obsoleteGuardAndReplayedReceiptCannotReviveDeletedFolderOrBlockTaskStatus() = runBlocking {
+        db.syncMetaDao().set(SyncMetaEntity(SyncEngine.v2SyncCursorKey(owner), "1"))
+        db.withTransaction {
+            db.folderDao().upsert(FolderEntity("old", owner, null, "old", "1024", 3, null,
+                createdAt = now, updatedAt = now, pendingSync = true))
+            for (version in 1L..2L) {
+                engine.recordLocalMutation("folder.update", "old", version, mapOf("status" to "DONE"))
+                val item = db.outboxDao().getPendingItems(owner).last()
+                db.syncJournalDao().guard(listOf(SyncGuardEntity(item.mutationId, "folder", "old")))
+            }
+            db.taskDao().upsertTask(task("active", true).copy(status = TaskStatus.DONE, version = 2))
+            engine.recordLocalMutation("task.update", "active", 1, mapOf("status" to "DONE"))
+        }
+        val ids = db.outboxDao().getPendingItems(owner).map { it.mutationId }
+        server.enqueue(capabilities())
+        server.enqueue(response("""{"nextCursor":"2","changes":[{"seq":"2","entityType":"folder","entityId":"old","entityVersion":2,"operation":"delete"}],"hasMore":false}"""))
+        val rows = ids.mapIndexed { index, id ->
+            val result = if (index < 2) """{"id":"old","title":"old","rank":"1024","version":1}"""
+                else """{"id":"active","title":"active","referenceId":"TASK-1","rank":"1024","version":2,"status":"DONE"}"""
+            """{"mutationId":"$id","status":"applied","replayed":true,"result":$result}"""
+        }
+        server.enqueue(response("""{"protocolVersion":2,"results":[${rows.joinToString(",")}]}"""))
+        server.enqueue(response("""{"nextCursor":"3","changes":[],"hasMore":false}"""))
+        assertEquals(SyncOutcome.Success, engine.triggerSync())
+        assertEquals(0, db.outboxDao().countPending(owner))
+        assertNotNull(db.folderDao().getById("old", owner)?.deletedAt)
+        assertEquals(TaskStatus.DONE, db.taskDao().getTaskById("active", owner)?.status)
+        assertTrue(db.syncJournalDao().guards().isEmpty())
+    }
+
     @Test fun directoryPagingUsesAnOpaqueCursorAndNeverAdvancesGlobalSync() = runBlocking {
-        val cursor = "d1.%7B%22cursor%22%3A%22opaque%22%7D"
+        val cursor = "d2.%7B%22cursor%22%3A%22opaque%22%7D"
         db.taskDao().upsertTask(task("unloaded-cache"))
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -92,7 +122,7 @@ class SyncEngineTest {
                 if (request.path == "/api/v2/sync/capabilities") capabilities()
                 else if (request.requestUrl!!.queryParameter("cursor") != null)
                     response("""{"code":"SYNC_CURSOR_EXPIRED","message":"directory revision changed"}""", 410)
-                else response(directory(if (++firstPages == 1) "old-page" else "new-page", if (firstPages == 1) "expired" else null))
+                else response(directory(if (++firstPages == 1) "old-page" else "new-page", if (firstPages == 1) "d1.expired" else null))
         }
         assertEquals(SyncOutcome.Success, engine.loadDirectoryPage(null))
         assertEquals(SyncOutcome.Success, engine.loadDirectoryPage(null, append = true))

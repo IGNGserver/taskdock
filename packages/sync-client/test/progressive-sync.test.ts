@@ -34,6 +34,8 @@ function task(id = uuidv7(), title = 'remote'): LocalTreeTask {
     id,
     parentFolderId: null,
     title,
+    referenceId: 'FIX-' + id,
+    completedAt: null,
     status: 'TODO',
     rank: '1024',
     version: 1,
@@ -53,7 +55,7 @@ function change(row: LocalTreeTask): PullResult['changes'][number] {
 }
 function transport(): V2SyncTransport {
   return {
-    snapshot: vi.fn(async () => ({
+    snapshot: vi.fn<V2SyncTransport['snapshot']>(async () => ({
       folders: [],
       tasks: [],
       notes: [],
@@ -80,9 +82,12 @@ function transport(): V2SyncTransport {
       nextPage: page === 0 ? 1 : null,
       changes: [],
     })),
-    preview: vi.fn(async () => ({ complete: false, changes: [] })),
+    preview: vi.fn<NonNullable<V2SyncTransport['preview']>>(async () => ({
+      complete: false,
+      changes: [],
+    })),
     pull: vi.fn(async (cursor) => ({ changes: [], nextCursor: cursor, hasMore: false })),
-    push: vi.fn(async (request) => ({
+    push: vi.fn<V2SyncTransport['push']>(async (request) => ({
       results: request.mutations.map((mutation) => ({
         mutationId: mutation.mutationId,
         status: 'applied',
@@ -419,5 +424,120 @@ describe('v2 progressive sync', () => {
     await expect(new V2SyncEngine(db, uuidv7(), tx).sync()).rejects.toThrow('offline');
     expect(await db.tasks.get(before.id)).toEqual(before);
     expect(await db.syncMeta.get('v2:cursor')).toBeUndefined();
+  });
+
+  it('never rolls back a later rename when retiring a legacy optimistic image', async () => {
+    const db = database();
+    const clientId = uuidv7();
+    const id = uuidv7();
+    const now = new Date().toISOString();
+    const before = {
+      id,
+      title: 'original',
+      rank: '1',
+      parentFolderId: null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const after = { ...before, version: 2, pendingSync: true, status: 'DONE' };
+    const renamed = { ...before, version: 2, title: 'new name', pendingSync: true };
+    await db.folders.put(renamed);
+    await db.syncMeta.put({ key: 'v2:cursor', value: '1' });
+    await db.outbox.add({
+      command: 'folder.update',
+      clientId,
+      entityId: id,
+      mutationId: uuidv7(),
+      baseVersion: 1,
+      occurredAt: now,
+      payload: { status: 'DONE' },
+      attempts: 0,
+      nextAttemptAt: 0,
+      beforeImage: { rows: [{ table: 'folders', id, value: before }] },
+      afterImage: { rows: [{ table: 'folders', id, value: after }] },
+    });
+    await new V2SyncEngine(db, clientId, transport()).sync();
+    expect(await db.folders.get(id)).toMatchObject({
+      title: renamed.title,
+      version: renamed.version,
+    });
+    expect(await db.folders.get(id)).not.toHaveProperty('status');
+  });
+
+  it('pushes a legacy status-only folder.update with the same batch and clears both applied rows', async () => {
+    const db = database();
+    const tx = transport();
+    await db.syncMeta.put({ key: 'v2:cursor', value: '1' });
+    const folderId = uuidv7();
+    const taskId = uuidv7();
+    const statusMutationId = uuidv7();
+    const taskMutationId = uuidv7();
+    const clientId = uuidv7();
+    await db.folders.put({
+      id: folderId,
+      parentFolderId: null,
+      title: '旧队列目录',
+      rank: '1024',
+      version: 1,
+      createdAt: '2026-10-20T00:00:00.000Z',
+      updatedAt: '2026-10-20T00:00:00.000Z',
+    });
+    await db.outbox.bulkAdd([
+      {
+        mutationId: statusMutationId,
+        clientId,
+        command: 'folder.update',
+        entityId: folderId,
+        baseVersion: 1,
+        occurredAt: '2026-10-20T00:00:00.000Z',
+        payload: { status: 'DONE' },
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+      {
+        mutationId: taskMutationId,
+        clientId,
+        command: 'task.create',
+        entityId: taskId,
+        baseVersion: null,
+        occurredAt: '2026-10-20T00:00:00.000Z',
+        payload: { parentFolderId: null, title: '同批合法任务' },
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+    ]);
+    tx.push = vi.fn<V2SyncTransport['push']>(async (request) => ({
+      results: request.mutations.map((mutation) => ({
+        mutationId: mutation.mutationId,
+        status: 'applied' as const,
+      })),
+    }));
+    await new V2SyncEngine(db, clientId, tx).sync();
+    expect(tx.push).toHaveBeenCalledTimes(1);
+    expect(tx.push).toHaveBeenCalledWith({
+      protocolVersion: 2,
+      clientId,
+      mutations: [
+        expect.objectContaining({
+          command: 'folder.update',
+          payload: { status: 'DONE' },
+        }),
+        expect.objectContaining({
+          command: 'task.create',
+          payload: { parentFolderId: null, title: '同批合法任务' },
+        }),
+      ],
+    });
+    expect(await db.outbox.count()).toBe(0);
+    expect(await db.folders.get(folderId)).toEqual({
+      id: folderId,
+      parentFolderId: null,
+      title: '旧队列目录',
+      rank: '1024',
+      version: 1,
+      createdAt: '2026-10-20T00:00:00.000Z',
+      updatedAt: '2026-10-20T00:00:00.000Z',
+    });
   });
 });

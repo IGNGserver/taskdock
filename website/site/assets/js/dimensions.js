@@ -1,11 +1,11 @@
 // “一个任务，四个维度”：同一个任务在目录、日程、流程、步骤四个视图里被引用。
 // 切换视图时，任务卡作为共享元素在视图之间移动（View Transitions）；
-// 任意一处切换状态，所有引用同时更新；文件夹状态由文件夹自己维护，不跟着任务变。
+// 任意一处切换状态，所有引用同时更新；文件夹只组织任务，没有自己的状态或生命周期。
 
 const NEXT = { todo: 'doing', doing: 'done', done: 'todo' };
 const LABEL = { todo: '待开始', doing: '进行中', done: '已完成' };
 const DESC = {
-  tree: '文件夹可以无限嵌套，同一级里文件夹和任务并存。文件夹也有自己的三态状态，默认待开始，在更多菜单里切换；后代任务只用来统计完成进度。',
+  tree: '文件夹可以无限嵌套，同一级里文件夹和任务并存。文件夹只负责组织项目和任务，没有自己的状态、生命周期或标签；任务保留自己的三态状态，文件夹只用来显示后代任务的完成进度。',
   time: '同一个任务可以同时出现在多个日期，也可以挂在「额度重置后」「上线前」这样的自定义事件上。',
   flow: '把任务放进分阶段的流程看板。一个任务可以加入多个流程，在同一个流程里只出现一次。',
   steps:
@@ -66,14 +66,14 @@ function views() {
   return {
     tree: `
       <div class="tree">
-        <div class="tree-row is-folder">${svg('i-folder')}开发<span class="agg" style="color: var(--amber)">进行中</span></div>
-        <div class="tree-row is-folder" style="--depth:1">${svg('i-folder')}TaskDock<span class="agg" style="color: var(--amber)">进行中</span></div>
-        <div class="tree-row is-folder" style="--depth:2">${svg('i-folder')}发布 2.0<span class="agg" style="color: var(--amber)">进行中</span></div>
+        <div class="tree-row is-folder">${svg('i-folder')}开发<span class="agg">3 项</span></div>
+        <div class="tree-row is-folder" style="--depth:1">${svg('i-folder')}TaskDock<span class="agg">2 项</span></div>
+        <div class="tree-row is-folder" style="--depth:2">${svg('i-folder')}发布 2.0<span class="agg">1 项</span></div>
         ${focusCard('style="--depth:3"')}
         <div class="tree-row" style="--depth:3"><span class="status" data-s="done"></span>更新部署说明</div>
-        <div class="tree-row is-folder" style="--depth:2">${svg('i-folder')}Android<span class="agg">待开始</span></div>
+        <div class="tree-row is-folder" style="--depth:2">${svg('i-folder')}Android<span class="agg">0 项</span></div>
         <div class="tree-row" style="--depth:1"><span class="status" data-s="todo"></span>整理家里 NAS 的备份</div>
-        <p class="tree-note">文件夹状态在更多菜单里单独切换，点任务只改任务。</p>
+        <p class="tree-note">文件夹只负责组织目录；点击任务前的圆圈切换任务状态。</p>
       </div>`,
     time: `
       ${focusCard()}

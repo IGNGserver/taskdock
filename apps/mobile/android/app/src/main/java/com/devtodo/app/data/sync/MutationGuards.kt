@@ -58,6 +58,14 @@ internal fun mutationClosure(
     return selected
 }
 
+// Keep the original request and receipt key, but a retired operation owns no
+// local row and must not protect a missing folder during snapshot reconciliation.
+internal fun OutboxEntity.isRetiredFolderStatus(): Boolean =
+    command == "folder.update" && runCatching {
+        val payload = Json.parseToJsonElement(payloadJson).jsonObject
+        "status" in payload && "title" !in payload
+    }.getOrDefault(false)
+
 internal const val RECONCILED = "TERMINAL:RECONCILED:"
 internal fun OutboxEntity.needsReconciliation() =
     lastError?.let { it.startsWith("TERMINAL:") && !it.startsWith(RECONCILED) &&
@@ -100,6 +108,7 @@ class MutationGuards(private val db: AppDatabase, private val json: Json) {
     }
 
     suspend fun track(item: OutboxEntity, additionalTargets: Set<Pair<String, String>> = emptySet()) {
+        if (item.isRetiredFolderStatus()) return
         val payload = json.parseToJsonElement(item.payloadJson).jsonObject
         val targets = additionalTargets.toMutableSet()
         fun add(type: String, id: String?) { if (id != null) targets += type to id }

@@ -19,6 +19,16 @@ class MutationGuardsTest {
     )
 
     @Test
+    fun onlyTheRetiredFolderWriteLosesItsGuard() {
+        val task = item("one", 1).copy(payloadJson = """{"status":"DONE"}""")
+        val legacy = task.copy(command = "folder.update")
+        assertEquals(false, task.isRetiredFolderStatus())
+        assertEquals(true, legacy.isRetiredFolderStatus())
+        assertEquals(false, legacy.copy(payloadJson = """{"status":"DONE","title":"keep"}""").isRetiredFolderStatus())
+        assertEquals(false, legacy.copy(payloadJson = "{}").isRetiredFolderStatus())
+    }
+
+    @Test
     fun siblingCapturesShareProtectionButNotDependencies() {
         val first = item("a", 1).copy(command = "task.create", payloadJson = """{"datePointId":"today"}""")
         val second = first.copy(id = 2, mutationId = "b", entityId = "b")

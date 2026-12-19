@@ -1605,7 +1605,7 @@
         }
       ],
       "get": {
-        "description": "Owner-scoped direct children, ordered by status group, numeric rank, kind (folder first), then id. Omit limit for legacy unpaged reads. Cursors are bound to owner, parent and revision; writes expire existing walks.",
+        "description": "Owner-scoped direct children. Folders have no status/lifecycle and come first ordered by rank and id; tasks follow in status groups (IN_PROGRESS → TODO → DONE), then rank and id. Omit limit for legacy unpaged reads. Cursors (d2) are bound to owner, parent and revision; writes expire existing walks. Previous d1 cursors are always rejected with 410 SYNC_CURSOR_EXPIRED even on the same revision, requiring a reload from the first page.",
         "parameters": [
           {
             "name": "parentFolderId",

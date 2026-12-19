@@ -166,7 +166,6 @@ async function workspace(page: Page) {
               kind: 'FOLDER',
               folder: item,
               aggregate: {
-                status: 'TODO',
                 todoCount: 0,
                 inProgressCount: 0,
                 doneCount: 0,
@@ -239,7 +238,6 @@ async function workspace(page: Page) {
               kind: 'FOLDER',
               folder: item,
               aggregate: {
-                status: 'TODO',
                 todoCount: 0,
                 inProgressCount: 0,
                 doneCount: 0,

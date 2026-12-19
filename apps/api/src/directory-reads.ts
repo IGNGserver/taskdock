@@ -16,18 +16,17 @@ import { directoryChildrenQuery, FOLDER_PATH_QUERY, OWNER_REVISION } from './sql
 import { v2SqlDto as dto } from './v2-sql-dto.js';
 
 function directoryDto(row: Record<string, unknown>, kind: 'FOLDER' | 'TASK') {
+  // Folders have no lifecycle status/completedAt; tasks keep their own status.
   const keys = [
     'id',
     'parent_folder_id',
     'title',
-    'status',
-    'completed_at',
     'rank',
     'version',
     'created_at',
     'updated_at',
     'deleted_at',
-    ...(kind === 'TASK' ? ['reference_id'] : []),
+    ...(kind === 'TASK' ? ['reference_id', 'status', 'completed_at'] : []),
   ];
   return dto(Object.fromEntries(keys.map((key) => [key, row[key]])));
 }
@@ -108,7 +107,7 @@ export class DirectoryReads {
       return this.tree.listFolders(owner);
     }
     const result = await this.tree.sql.v2Query(
-      'SELECT *, rank::text AS rank FROM folders WHERE owner_id=$1 AND deleted_at IS NULL ORDER BY folders.`rank`,id',
+      'SELECT id, owner_id, parent_folder_id, title, rank::text AS rank, version, created_at, updated_at, deleted_at FROM folders WHERE owner_id=$1 AND deleted_at IS NULL ORDER BY folders.`rank`,id',
       [owner],
     );
     return result.rows.map((row) => directoryDto(row, 'FOLDER')) as unknown as FolderDto[];

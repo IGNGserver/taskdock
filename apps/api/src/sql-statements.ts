@@ -104,8 +104,6 @@ const SNAPSHOT_COLLECTIONS: SnapshotCollection[] = [
       'owner_id',
       'parent_folder_id',
       'title',
-      'status',
-      { name: 'completed_at', timestamp: true },
       { name: 'rank', asChar: true },
       'version',
       { name: 'created_at', timestamp: true },
@@ -315,7 +313,17 @@ export const OWNER_SNAPSHOT_QUERY: Record<DatabaseDialectName, string> = {
      (SELECT u.next_task_number FROM users u
       WHERE u.id = $1 AND u.disabled_at IS NULL) AS next_task_number,
      ${OWNER_REVISION}::text AS \`cursor\`,
-     COALESCE((SELECT jsonb_agg(to_jsonb(f) || jsonb_build_object('rank', f.rank::text) ORDER BY f.id)
+     COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                 'id', f.id,
+                 'owner_id', f.owner_id,
+                 'parent_folder_id', f.parent_folder_id,
+                 'title', f.title,
+                 'rank', f.rank::text,
+                 'version', f.version,
+                 'created_at', f.created_at,
+                 'updated_at', f.updated_at,
+                 'deleted_at', f.deleted_at
+               ) ORDER BY f.id)
                FROM folders f WHERE f.owner_id = $1), '[]'::jsonb) AS folders,
      COALESCE((SELECT jsonb_agg(to_jsonb(t) || jsonb_build_object('rank', t.rank::text) ORDER BY t.id)
                FROM tasks t WHERE t.owner_id = $1), '[]'::jsonb) AS tasks,
@@ -351,7 +359,8 @@ export interface DirectoryQueryParts {
 /**
  * Bounded directory page. Both engines walk the folder subtree, aggregate the
  * three task counters and materialise one page; only the JSON construction and
- * the FILTER aggregates differ.
+ * the FILTER aggregates differ. Folders are their own leading group ordered by
+ * rank; tasks follow in status groups (IN_PROGRESS → TODO → DONE) by rank.
  */
 export function directoryChildrenQuery(
   dialect: DatabaseDialectName,
@@ -372,13 +381,11 @@ export function directoryChildrenQuery(
   FROM branch b LEFT JOIN tasks t ON t.owner_id=$1 AND t.parent_folder_id=b.id AND t.deleted_at IS NULL
   GROUP BY b.root
 ), entries AS (
-  SELECT f.id,f.\`rank\` AS r,0 AS k,
-    CASE f.status WHEN 'IN_PROGRESS' THEN 0 WHEN 'TODO' THEN 1 ELSE 2 END AS g,
-    JSON_OBJECT('status',f.status,
-        'todoCount',c.todo,'inProgressCount',c.progress,'doneCount',c.done,'totalCount',c.total) AS aggregate
+  SELECT f.id,f.\`rank\` AS r,0 AS k,0 AS g,
+    JSON_OBJECT('todoCount',c.todo,'inProgressCount',c.progress,'doneCount',c.done,'totalCount',c.total) AS aggregate
   FROM folders f JOIN counts c ON c.root=f.id WHERE f.owner_id=$1 AND f.deleted_at IS NULL AND ${parentWhere}
   UNION ALL
-  SELECT t.id,t.\`rank\`,1,CASE t.status WHEN 'IN_PROGRESS' THEN 0 WHEN 'TODO' THEN 1 ELSE 2 END,
+  SELECT t.id,t.\`rank\`,1,CASE t.status WHEN 'IN_PROGRESS' THEN 1 WHEN 'TODO' THEN 2 ELSE 3 END,
     NULL
   FROM tasks t WHERE t.owner_id=$1 AND t.deleted_at IS NULL AND ${parentWhere}
 ), page AS (
@@ -403,19 +410,20 @@ ORDER BY p.g,p.r,p.k,p.id`;
   FROM branch b LEFT JOIN tasks t ON t.owner_id=$1 AND t.parent_folder_id=b.id AND t.deleted_at IS NULL
   GROUP BY b.root
 ), entries AS (
-  SELECT f.id,f.rank AS r,0 AS k,
-    CASE f.status WHEN 'IN_PROGRESS' THEN 0 WHEN 'TODO' THEN 1 ELSE 2 END AS g,
-    jsonb_build_object('status',f.status,
-        'todoCount',c.todo,'inProgressCount',c.progress,'doneCount',c.done,'totalCount',c.total) AS aggregate
+  SELECT f.id,f.rank AS r,0 AS k,0 AS g,
+    jsonb_build_object('todoCount',c.todo,'inProgressCount',c.progress,'doneCount',c.done,'totalCount',c.total) AS aggregate
   FROM folders f JOIN counts c ON c.root=f.id WHERE f.owner_id=$1 AND f.deleted_at IS NULL AND ${parentWhere}
   UNION ALL
-  SELECT t.id,t.rank,1,CASE t.status WHEN 'IN_PROGRESS' THEN 0 WHEN 'TODO' THEN 1 ELSE 2 END,
+  SELECT t.id,t.rank,1,CASE t.status WHEN 'IN_PROGRESS' THEN 1 WHEN 'TODO' THEN 2 ELSE 3 END,
     NULL::jsonb
   FROM tasks t WHERE t.owner_id=$1 AND t.deleted_at IS NULL AND ${parentWhere}
 ), page AS MATERIALIZED (
   SELECT * FROM entries ${seek} ORDER BY g,r,k,id ${take}
 ) SELECT CASE p.k WHEN 0 THEN
-  jsonb_build_object('kind','FOLDER','folder',to_jsonb(f) || jsonb_build_object('rank',f.rank::text),'aggregate',p.aggregate)
+  jsonb_build_object('kind','FOLDER','folder',jsonb_build_object(
+    'id',f.id,'owner_id',f.owner_id,'parent_folder_id',f.parent_folder_id,'title',f.title,
+    'rank',f.rank::text,'version',f.version,'created_at',f.created_at,'updated_at',f.updated_at,
+    'deleted_at',f.deleted_at),'aggregate',p.aggregate)
   ELSE jsonb_build_object('kind','TASK','task',to_jsonb(t) || jsonb_build_object('rank',t.rank::text)) END AS item
 FROM page p
 LEFT JOIN folders f ON p.k=0 AND f.owner_id=$1 AND f.id=p.id
@@ -440,7 +448,7 @@ export const FOLDER_PATH_QUERY: Record<DatabaseDialectName, string> = {
 /** Full folder ancestry rows (used by the bootstrap task detail). */
 export const FOLDER_FULL_PATH_QUERY: Record<DatabaseDialectName, string> = {
   postgres:
-    'WITH RECURSIVE path AS (SELECT f.*, ARRAY[f.id] AS visited, 0 AS depth FROM folders f WHERE owner_id = $1 AND id = $2 UNION ALL SELECT f.*, path.visited || f.id, depth + 1 FROM folders f JOIN path ON f.id = path.parent_folder_id WHERE f.owner_id = $1 AND NOT f.id = ANY(path.visited)) SELECT * FROM path ORDER BY depth DESC',
+    'WITH RECURSIVE path AS (SELECT f.id, f.title, f.parent_folder_id, ARRAY[f.id] AS visited, 0 AS depth FROM folders f WHERE owner_id = $1 AND id = $2 UNION ALL SELECT f.id, f.title, f.parent_folder_id, path.visited || f.id, depth + 1 FROM folders f JOIN path ON f.id = path.parent_folder_id WHERE f.owner_id = $1 AND NOT f.id = ANY(path.visited)) SELECT * FROM path ORDER BY depth DESC',
   mysql:
-    'WITH RECURSIVE path AS (SELECT f.*, 0 AS depth FROM folders f WHERE owner_id = $1 AND id = $2 UNION ALL SELECT f.*, depth + 1 FROM folders f JOIN path ON f.id = path.parent_folder_id WHERE f.owner_id = $1 AND path.depth < 100) SELECT * FROM path ORDER BY depth DESC',
+    'WITH RECURSIVE path AS (SELECT f.id, f.title, f.parent_folder_id, 0 AS depth FROM folders f WHERE owner_id = $1 AND id = $2 UNION ALL SELECT f.id, f.title, f.parent_folder_id, depth + 1 FROM folders f JOIN path ON f.id = path.parent_folder_id WHERE f.owner_id = $1 AND path.depth < 100) SELECT * FROM path ORDER BY depth DESC',
 };

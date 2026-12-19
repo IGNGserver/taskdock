@@ -1299,7 +1299,8 @@ class SyncEngine(
                             // The optimistic row is now authoritative on the server,
                             // so drop its pending flag before the next pull.
                             markEntitySynced(ownerId, original)
-                            applyReturnedResult(ownerId, original.command, result.result)
+                            // A replayed legacy receipt can describe a folder deleted since the first upload.
+                            if (!original.isRetiredFolderStatus()) applyReturnedResult(ownerId, original.command, result.result)
                         }
                     }
                     "conflict" -> {
@@ -1839,8 +1840,27 @@ class SyncEngine(
         val items = db.outboxDao().getPendingItems(ownerId)
         val tracker = MutationGuards(db, api.json)
         val tracked = db.syncJournalDao().guards().map { it.mutationId }.toSet()
-        items.filter { it.mutationId !in tracked && it.lastError?.startsWith(RECONCILED) != true }
+        val (retired, active) = items.partition { it.isRetiredFolderStatus() }
+        active.filter { it.mutationId !in tracked && it.lastError?.startsWith(RECONCILED) != true }
             .forEach { tracker.track(it) }
+        if (retired.isNotEmpty()) {
+            // Undo only the old UI's unconfirmed version increments, newest first.
+            // A real rename, move or delete retains its own guard and version.
+            val ids = retired.map { it.mutationId }.toSet()
+            val protectedFolders = db.syncJournalDao().guards().filter {
+                it.entityType == "folder" && it.mutationId !in ids
+            }.map { it.entityId }.toSet()
+            for (item in retired.asReversed()) {
+                val base = item.baseVersion ?: continue
+                if (item.entityId !in protectedFolders && base > 0) {
+                    db.openHelper.writableDatabase.execSQL(
+                        "UPDATE folders SET version = ? WHERE ownerId = ? AND id = ? AND pendingSync = 1 AND deletedAt IS NULL AND version = ?",
+                        arrayOf(base, ownerId, item.entityId, base + 1),
+                    )
+                }
+            }
+            retired.filter { it.mutationId in tracked }.forEach { tracker.release(it) }
+        }
         for ((type, table) in MutationGuards.tables) {
             db.openHelper.writableDatabase.execSQL("UPDATE $table SET pendingSync = 0 WHERE ownerId = ? AND pendingSync = 1 AND NOT EXISTS (SELECT 1 FROM sync_guards WHERE entityType = ? AND entityId = $table.id)", arrayOf(ownerId, type))
         }
@@ -1883,8 +1903,6 @@ class SyncEngine(
         dto.updatedAt ?: now,
         null,
         false,
-        TaskStatus.valueOf(dto.status.name),
-        dto.completedAt,
     )
     private fun treeTaskEntity(dto: TreeTaskDto, ownerId: String, now: String) = TaskEntity(dto.id, dto.ownerId ?: ownerId, null, dto.referenceId, dto.title, dto.status, TaskCategory.MISC, TaskPriority.NONE, dto.rank, dto.version, dto.archivedAt, dto.createdAt ?: now, dto.updatedAt ?: now, dto.parentFolderId, dto.completedAt, dto.archivedByOperationId, dto.deletedAt, false)
     private fun noteEntity(dto: NoteDto, ownerId: String, now: String) = NoteEntity(dto.id, dto.ownerId ?: ownerId, dto.taskId, dto.contentMarkdown, dto.version, dto.createdAt ?: now, dto.updatedAt ?: now, dto.deletedAt, false)

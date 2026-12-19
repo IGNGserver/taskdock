@@ -346,6 +346,53 @@ export interface UpgradePendingMutation {
   payload: Record<string, unknown>;
 }
 
+function retiredFolderStatus(item: OutboxItem) {
+  return (
+    item.command === 'folder.update' &&
+    item.payload['status'] !== undefined &&
+    item.payload['title'] === undefined
+  );
+}
+
+// An old UI incremented the local version for a status-only edit. The Hub
+// emits no change for it. Undo only that exact optimistic revision, never
+// insert an absent row or roll back an intervening rename, move or deletion.
+async function retireFolderProjection(db: DevTodoDatabase, item: OutboxItem) {
+  const image = (state?: LocalStateImage) =>
+    state?.rows.find((row) => row.table === 'folders' && row.id === item.entityId)?.value;
+  const before = image(item.beforeImage);
+  const after = image(item.afterImage);
+  if (
+    !isRecord(before) ||
+    !isRecord(after) ||
+    before['id'] !== item.entityId ||
+    typeof item.baseVersion !== 'number' ||
+    before['version'] !== item.baseVersion ||
+    typeof before['updatedAt'] !== 'string' ||
+    before['deletedAt'] ||
+    after['id'] !== item.entityId ||
+    after['version'] !== item.baseVersion + 1
+  )
+    return;
+  const current = await db.folders.get(item.entityId);
+  if (
+    !current?.pendingSync ||
+    current.deletedAt ||
+    current.version !== after['version'] ||
+    current.updatedAt !== after['updatedAt'] ||
+    current.title !== before['title'] ||
+    current.rank !== before['rank'] ||
+    current.parentFolderId !== before['parentFolderId']
+  )
+    return;
+  await db.folders.put({
+    ...withoutFolderLifecycle(current),
+    version: item.baseVersion,
+    updatedAt: before['updatedAt'],
+    pendingSync: before['pendingSync'] === true,
+  });
+}
+
 /**
  * Converts every known v1 outbox command in-place. Commands that cannot be
  * represented safely as a relative v2 intent remain in the outbox and are
@@ -353,8 +400,11 @@ export interface UpgradePendingMutation {
  */
 export async function convertV1OutboxForV2(db: DevTodoDatabase): Promise<UpgradePendingMutation[]> {
   const pending: UpgradePendingMutation[] = [];
-  await db.transaction('rw', [db.outbox, db.syncMeta], async () => {
+  await db.transaction('rw', [db.outbox, db.syncMeta, db.folders], async () => {
     const items = await db.outbox.orderBy('id').toArray();
+    for (const item of items.slice().reverse()) {
+      if (retiredFolderStatus(item)) await retireFolderProjection(db, item);
+    }
     for (const item of items) {
       let command = item.command;
       let payload = { ...item.payload };
@@ -410,7 +460,9 @@ export async function convertV1OutboxForV2(db: DevTodoDatabase): Promise<Upgrade
         item.command.startsWith('workflowStage.') ||
         item.command.startsWith('workflowTask.')
       ) {
-        // Already-v2 commands are intentionally kept byte-for-byte.
+        // Already-v2 commands are intentionally kept byte-for-byte so retried
+        // outbox rows preserve the server idempotency receipt hash. The server
+        // tolerates or explicitly rejects legacy folder-status fields.
       } else if (item.command.startsWith('rollover.')) {
         reason = 'v1 rollover 操作不支持直接推送到 v2，已归档为升级待处理项';
       } else if (
@@ -938,7 +990,11 @@ export class SyncEngine {
       return;
     }
     if (!change.snapshot || !isRecord(change.snapshot)) return;
-    await table.put(change.snapshot as never);
+    await table.put(
+      (change.entityType === 'folder'
+        ? withoutFolderLifecycle(change.snapshot)
+        : change.snapshot) as never,
+    );
   }
 
   private async flushDeferredChanges(): Promise<void> {
@@ -1596,7 +1652,9 @@ export class V2SyncEngine {
         if (server['deletedAt']) throw new Error('该记录已删除，请先导出本地改动');
         if ((await this.db.outbox.get(item.id!))?.mutationId !== item.mutationId)
           throw new Error('本地操作已变化，请重新核对');
-        await table.put(server as never);
+        await table.put(
+          (conflict.entityType === 'folder' ? withoutFolderLifecycle(server) : server) as never,
+        );
         const beforeImage = await captureLocalStateImage(
           this.db,
           item.command,
@@ -1680,7 +1738,7 @@ export class V2SyncEngine {
         const remaining = current.filter((candidate) => !discardedIds.has(candidate.mutationId));
         await this.db.outbox.bulkDelete(discarded.map((candidate) => candidate.id!));
         for (const pending of remaining) {
-          if (pending.afterImage) await replayV2Image(this.db, pending.afterImage);
+          if (pending.afterImage) await replayV2Image(this.db, pending.afterImage, pending);
         }
         const now = new Date().toISOString();
         const conflicts = await this.db.conflicts.toArray();
@@ -1732,7 +1790,7 @@ export class V2SyncEngine {
           // through v1 GET compatibility paths after a v2 snapshot.
           this.db.projects.clear(),
         ]);
-        await this.db.folders.bulkPut(snapshot.folders);
+        await this.db.folders.bulkPut(snapshot.folders.map(withoutFolderLifecycle));
         await this.db.tasks.bulkPut(snapshot.tasks);
         await this.db.notes.bulkPut(snapshot.notes);
         await this.db.taskSteps.bulkPut(snapshot.taskSteps);
@@ -1747,7 +1805,7 @@ export class V2SyncEngine {
         await this.db.syncMeta.bulkDelete(['v2:bootstrap', ...pageKeys]);
         for (const item of pending) {
           if (item.id !== undefined) await this.db.outbox.put(item);
-          if (item.afterImage) await replayV2Image(this.db, item.afterImage);
+          if (item.afterImage) await replayV2Image(this.db, item.afterImage, item);
         }
       },
     );
@@ -1814,20 +1872,29 @@ export class V2SyncEngine {
           )
             continue;
           if (change.operation === 'delete') {
-            if (isRecord(change.snapshot) || isRecord(current)) {
-              await table.put({
-                ...(isRecord(change.snapshot) ? change.snapshot : (current as object)),
-                deletedAt:
-                  (isRecord(change.snapshot) && change.snapshot['deletedAt']) ||
-                  new Date().toISOString(),
+            const source = isRecord(change.snapshot) ? change.snapshot : current;
+            if (isRecord(source)) {
+              const tombstone = {
+                ...source,
+                deletedAt: source['deletedAt'] || new Date().toISOString(),
                 version: change.entityVersion,
-              } as never);
+              };
+              await table.put(
+                (change.entityType === 'folder'
+                  ? withoutFolderLifecycle(tombstone)
+                  : tombstone) as never,
+              );
             }
-          } else if (isRecord(change.snapshot)) await table.put(change.snapshot as never);
+          } else if (isRecord(change.snapshot))
+            await table.put(
+              (change.entityType === 'folder'
+                ? withoutFolderLifecycle(change.snapshot)
+                : change.snapshot) as never,
+            );
         }
         // P1-12: Protect unconfirmed local optimistic state by re-applying active after-images
         for (const item of pending) {
-          if (item.afterImage) await replayV2Image(this.db, item.afterImage);
+          if (item.afterImage) await replayV2Image(this.db, item.afterImage, item);
         }
         if (nextCursor !== undefined)
           await this.db.syncMeta.put({ key: 'v2:cursor', value: nextCursor });
@@ -1959,7 +2026,7 @@ export class V2SyncEngine {
           await table.bulkDelete(removed.map((row) => (row as { id: string }).id));
         }
         for (const item of await this.db.outbox.toArray())
-          if (item.afterImage) await replayV2Image(this.db, item.afterImage);
+          if (item.afterImage) await replayV2Image(this.db, item.afterImage, item);
         await this.db.projects.clear();
         await this.db.syncMeta.put({ key: 'v2:cursor', value: manifest.cursor });
         await this.db.syncMeta.bulkDelete(['v2:bootstrap', ...pages.map((row) => row.key)]);
@@ -2030,18 +2097,27 @@ export async function applyLocalStateImage(
   for (const row of image.rows) {
     const table = imageTable(db, row.table);
     if (row.value === null) await table.delete(row.id);
-    else await table.put(row.value as never);
+    else
+      await table.put(
+        (row.table === 'folders' ? withoutFolderLifecycle(row.value) : row.value) as never,
+      );
   }
 }
 
 /** Keep the intent for conflict handling, but never overlay a live row on a tombstone. */
-export async function replayV2Image(db: DevTodoDatabase, image: LocalStateImage): Promise<void> {
+export async function replayV2Image(
+  db: DevTodoDatabase,
+  image: LocalStateImage,
+  intent?: OutboxItem,
+): Promise<void> {
+  // Preserve the wire request for its receipt, without reapplying its obsolete image.
+  if (intent && retiredFolderStatus(intent)) return;
   for (const row of image.rows) {
     const table = imageTable(db, row.table);
     const current = await table.get(row.id);
     if (isRecord(current) && current['deletedAt']) continue;
     if (row.value === null) await table.delete(row.id);
-    else await table.put(row.value);
+    else await table.put(row.table === 'folders' ? withoutFolderLifecycle(row.value) : row.value);
   }
 }
 
@@ -2290,7 +2366,7 @@ function mergedConflictPayload(item: OutboxItem, merged: unknown): Record<string
   if (!isRecord(merged)) throw new Error('合并后的实体内容无效');
   const editableFields: Record<string, readonly string[]> = {
     'project.update': ['name', 'taskPrefix'],
-    'folder.update': ['title', 'status'],
+    'folder.update': ['title'],
     'task.update': ['title', 'projectId', 'category', 'status', 'priority', 'rank'],
     'timePoint.update': ['title'],
     'settings.update': ['timezone', 'weekStartsOn', 'defaultCaptureTarget'],
@@ -2351,17 +2427,10 @@ async function applyMergedOptimisticValue(
   if (item.command === 'folder.update') {
     const current = await db.folders.get(item.entityId);
     if (!current) throw new Error('本地文件夹不存在');
-    const nextStatus =
-      payload['status'] === 'TODO' ||
-      payload['status'] === 'IN_PROGRESS' ||
-      payload['status'] === 'DONE'
-        ? payload['status']
-        : (current.status ?? 'TODO');
+    if (retiredFolderStatus(item)) return;
     await db.folders.put({
-      ...current,
+      ...withoutFolderLifecycle(current),
       ...(typeof payload['title'] === 'string' ? { title: payload['title'] } : {}),
-      status: nextStatus,
-      completedAt: nextStatus === 'DONE' ? (current.completedAt ?? now) : null,
       version: version + 1,
       updatedAt: now,
       pendingSync: true,
@@ -2514,6 +2583,20 @@ function earliestBeforeImage(items: OutboxItem[]): LocalStateImage | null {
   return rows.size ? { rows: [...rows.values()] } : null;
 }
 
+/**
+ * Legacy snapshots/change feeds may still carry removed folder lifecycle
+ * fields. New clients ignore and strip them while preserving identity,
+ * hierarchy, versions, timestamps and tombstones.
+ */
+function withoutFolderLifecycle<T>(value: T): T {
+  if (!isRecord(value)) return value;
+  if (!('status' in value || 'completedAt' in value)) return value;
+  const next = { ...value };
+  delete next['status'];
+  delete next['completedAt'];
+  return next as T;
+}
+
 async function replaceV2Snapshot(db: DevTodoDatabase, snapshot: V2SnapshotResult): Promise<void> {
   await Promise.all([
     db.projects.clear(),
@@ -2529,7 +2612,7 @@ async function replaceV2Snapshot(db: DevTodoDatabase, snapshot: V2SnapshotResult
     db.settings.clear(),
     db.deferredChanges.clear(),
   ]);
-  await db.folders.bulkPut(snapshot.folders);
+  await db.folders.bulkPut(snapshot.folders.map(withoutFolderLifecycle));
   await db.tasks.bulkPut(snapshot.tasks);
   await db.notes.bulkPut(snapshot.notes);
   await db.taskSteps.bulkPut(snapshot.taskSteps);

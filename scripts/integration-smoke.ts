@@ -638,15 +638,15 @@ async function main(): Promise<void> {
     );
     assert(rootFolderIndex >= 0, 'v2 root folder missing from the level listing');
     assert(rootTaskIndex >= 0, 'v2 root task missing from the level listing');
-    const siblingStatus = (item: (typeof rootChildren)[number]) =>
-      item.kind === 'FOLDER' ? item.aggregate.status : item.task.status;
     assert(
-      siblingStatus(rootChildren[rootFolderIndex]!) === siblingStatus(rootChildren[rootTaskIndex]!),
-      'root folder and root task unexpectedly differ in status',
+      rootChildren[rootFolderIndex]?.kind === 'FOLDER' &&
+        !('status' in rootChildren[rootFolderIndex]!.folder) &&
+        !('status' in rootChildren[rootFolderIndex]!.aggregate),
+      'folder unexpectedly exposes lifecycle status',
     );
     assert(
       rootFolderIndex < rootTaskIndex,
-      'default ordering placed a same-status Task above its sibling Folder',
+      'default ordering placed a Task above a sibling Folder',
     );
 
     const preview = v2Store.previewDelete(owner.id, v2FolderId);

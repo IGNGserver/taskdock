@@ -5,7 +5,6 @@ import type {
   TimePointType,
   FolderAggregateDto,
   FolderDto,
-  FolderStatus,
   TreeItemDto,
 } from '@devtodo/contracts';
 import { marked } from 'marked';
@@ -55,25 +54,6 @@ export function transitionTask(
   }
   if (!['TODO', 'IN_PROGRESS', 'DONE'].includes(next)) {
     throw new DomainError('INVALID_STATE_TRANSITION', '任务状态转换无效');
-  }
-  return { status: next, completedAt: next === 'DONE' ? now : null };
-}
-
-export function transitionFolder(
-  current: FolderStatus,
-  next: FolderStatus,
-  now: Date,
-  currentCompletedAt?: Date | string | null,
-): { status: FolderStatus; completedAt: Date | null } {
-  if (current === next) {
-    if (current === 'DONE') {
-      const existing = currentCompletedAt ? new Date(currentCompletedAt) : now;
-      return { status: current, completedAt: Number.isNaN(existing.getTime()) ? now : existing };
-    }
-    return { status: current, completedAt: null };
-  }
-  if (!['TODO', 'IN_PROGRESS', 'DONE'].includes(next)) {
-    throw new DomainError('INVALID_STATE_TRANSITION', '文件夹状态转换无效');
   }
   return { status: next, completedAt: next === 'DONE' ? now : null };
 }
@@ -271,7 +251,6 @@ export async function renderSafeMarkdown(markdown: string): Promise<string> {
 export interface FolderTreeNode {
   id: string;
   parentFolderId: string | null;
-  status?: FolderStatus;
   deletedAt?: string | null;
 }
 
@@ -283,9 +262,9 @@ export interface FolderTaskForAggregate {
 }
 
 /**
- * Computes the v2 folder aggregate from active descendants. Folder status is
- * owned explicitly by the folder (defaulting to TODO), while descendant task
- * counts are still aggregated iteratively with cycle protection.
+ * Computes the v2 folder aggregate counts from active descendant tasks.
+ * Folders are organizational containers only: they have no own status or
+ * lifecycle, and the counts are read-only projections with cycle protection.
  */
 export function deriveFolderAggregate(
   folderId: string,
@@ -367,7 +346,6 @@ export function deriveFolderAggregates(
       counts.DONE += row.DONE;
     }
     result.set(folderId, {
-      status: folderMap.get(folderId)?.status ?? 'TODO',
       todoCount: counts.TODO,
       inProgressCount: counts.IN_PROGRESS,
       doneCount: counts.DONE,
@@ -397,21 +375,30 @@ export function assertFolderMoveAllowed(
   }
 }
 
+/**
+ * Folders are listed first in rank order because they only organize the tree;
+ * tasks keep their status groups (IN_PROGRESS → TODO → DONE), rank and id.
+ * No folder has a status or moves between task groups.
+ */
 export function sortTreeItems(items: readonly TreeItemDto[]): TreeItemDto[] {
-  const order: Record<FolderStatus, number> = { IN_PROGRESS: 0, TODO: 1, DONE: 2 };
+  const taskOrder: Record<TaskStatus, number> = { IN_PROGRESS: 0, TODO: 1, DONE: 2 };
   return [...items].sort((left, right) => {
-    const leftStatus = left.kind === 'FOLDER' ? left.aggregate.status : left.task.status;
-    const rightStatus = right.kind === 'FOLDER' ? right.aggregate.status : right.task.status;
-    const group = order[leftStatus] - order[rightStatus];
-    if (group) return group;
-    const leftRank = BigInt(left.kind === 'FOLDER' ? left.folder.rank : left.task.rank);
-    const rightRank = BigInt(right.kind === 'FOLDER' ? right.folder.rank : right.task.rank);
-    if (leftRank !== rightRank) return leftRank < rightRank ? -1 : 1;
-    // P1-4: Folder-first tie-breaking within same status and rank
     if (left.kind !== right.kind) return left.kind === 'FOLDER' ? -1 : 1;
-    const leftKey = `${left.kind}:${left.kind === 'FOLDER' ? left.folder.id : left.task.id}`;
-    const rightKey = `${right.kind}:${right.kind === 'FOLDER' ? right.folder.id : right.task.id}`;
-    return leftKey.localeCompare(rightKey);
+    if (left.kind === 'FOLDER' && right.kind === 'FOLDER') {
+      const leftRank = BigInt(left.folder.rank);
+      const rightRank = BigInt(right.folder.rank);
+      if (leftRank !== rightRank) return leftRank < rightRank ? -1 : 1;
+      return left.folder.id.localeCompare(right.folder.id);
+    }
+    if (left.kind === 'TASK' && right.kind === 'TASK') {
+      const group = taskOrder[left.task.status] - taskOrder[right.task.status];
+      if (group) return group;
+      const leftRank = BigInt(left.task.rank);
+      const rightRank = BigInt(right.task.rank);
+      if (leftRank !== rightRank) return leftRank < rightRank ? -1 : 1;
+      return left.task.id.localeCompare(right.task.id);
+    }
+    return 0;
   });
 }
 

@@ -21,12 +21,10 @@ export type TimePointType = z.infer<typeof TimePointTypeSchema>;
 
 /** v2 keeps the legacy contracts above only for the migration/compatibility API. */
 export const folderKinds = ['FOLDER', 'TASK'] as const;
-export const folderStatuses = ['TODO', 'IN_PROGRESS', 'DONE'] as const;
 export const workflowStageKind = z.literal('WORKFLOW_STAGE');
-export type FolderStatus = (typeof folderStatuses)[number];
 
+/** Derived task-progress counts for a folder; folders have no own status. */
 export interface FolderAggregateDto {
-  status: FolderStatus;
   todoCount: number;
   inProgressCount: number;
   doneCount: number;
@@ -37,8 +35,6 @@ export interface FolderDto {
   id: string;
   parentFolderId: string | null;
   title: string;
-  status?: FolderStatus;
-  completedAt?: string | null;
   rank: string;
   version: number;
   deletedAt?: string | null;
@@ -332,31 +328,45 @@ export const v2PushSchema = z.object({
 });
 export type V2PushRequest = z.infer<typeof v2PushSchema>;
 
+/**
+ * Folder titles stay editable; legacy folder status input is no longer part of
+ * the contract (non-strict REST parsing drops it for older clients, while
+ * status-only updates are rejected by the store instead of silently ignored).
+ */
 export const createFolderSchema = z.object({
   id: uuidSchema.optional(),
   parentFolderId: uuidSchema.nullable().default(null),
   title: z.string().trim().min(1).max(160),
-  status: TaskStatusSchema.optional(),
 });
 export const updateFolderSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
-  status: TaskStatusSchema.optional(),
   baseVersion: z.number().int().positive(),
 });
-export const treeMoveSchema = z.object({
-  item: z.object({ kind: z.enum(['FOLDER', 'TASK']), id: uuidSchema }),
-  parentFolderId: uuidSchema.nullable(),
-  before: z
-    .object({ kind: z.enum(['FOLDER', 'TASK']), id: uuidSchema })
-    .nullable()
-    .optional(),
-  after: z
-    .object({ kind: z.enum(['FOLDER', 'TASK']), id: uuidSchema })
-    .nullable()
-    .optional(),
-  expectedStatus: TaskStatusSchema,
-  baseVersion: z.number().int().positive(),
-});
+export const treeMoveSchema = z
+  .object({
+    item: z.object({ kind: z.enum(['FOLDER', 'TASK']), id: uuidSchema }),
+    parentFolderId: uuidSchema.nullable(),
+    before: z
+      .object({ kind: z.enum(['FOLDER', 'TASK']), id: uuidSchema })
+      .nullable()
+      .optional(),
+    after: z
+      .object({ kind: z.enum(['FOLDER', 'TASK']), id: uuidSchema })
+      .nullable()
+      .optional(),
+    // Required for task moves (status-group concurrency guard); folders have
+    // no status, and legacy folder moves may still carry this ignored field.
+    expectedStatus: TaskStatusSchema.optional(),
+    baseVersion: z.number().int().positive(),
+  })
+  .superRefine((value, context) => {
+    if (value.item.kind === 'TASK' && value.expectedStatus === undefined)
+      context.addIssue({
+        code: 'custom',
+        path: ['expectedStatus'],
+        message: '移动任务必须提供当前状态',
+      });
+  });
 export const createStepSchema = z.object({
   id: uuidSchema.optional(),
   title: z.string().trim().min(1).max(500),

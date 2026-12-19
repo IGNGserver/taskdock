@@ -183,11 +183,7 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
     for (const [source, key] of collections) {
       const value = row[source];
       const mapped = Array.isArray(value)
-        ? value.map((item) => {
-            const dto = v2SqlDto(item as Record<string, unknown>);
-            if (key === 'folders' && !dto['status']) dto['status'] = 'TODO';
-            return dto;
-          })
+        ? value.map((item) => v2SqlDto(item as Record<string, unknown>))
         : [];
       // JSON_ARRAYAGG does not preserve the derived table's ORDER BY.
       if (this.dialect === 'mysql')
@@ -488,8 +484,6 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
             owner_id: ownerId,
             parent_folder_id: nullableValue(row.parentFolderId),
             title: row.title,
-            status: row.status ?? 'TODO',
-            completed_at: nullableValue(row.completedAt),
             rank: row.rank,
             version: row.version,
             created_at: row.createdAt,
@@ -730,8 +724,6 @@ const FOLDER_COLUMNS = [
   'owner_id',
   'parent_folder_id',
   'title',
-  'status',
-  'completed_at',
   'rank',
   'version',
   'created_at',

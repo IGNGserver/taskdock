@@ -724,8 +724,25 @@ describe('TaskDock MCP tool semantics', () => {
       arguments: { title: 'MCP Journey Folder', idempotencyKey: 'journey-folder' },
     });
     expect(isErrorResult(folderResult)).toBe(false);
-    const folder = toolData(folderResult) as { id: string; title: string; status: string };
+    const folder = toolData(folderResult) as { id: string; title: string; status?: string };
     expect(folder.title).toBe('MCP Journey Folder');
+    expect(folder).not.toHaveProperty('status');
+
+    const rejectedFolderStatus = await client.callTool({
+      name: 'create_folder',
+      arguments: {
+        title: 'Status should be rejected',
+        status: 'DONE',
+        idempotencyKey: 'journey-folder-status',
+      },
+    });
+    expect(isErrorResult(rejectedFolderStatus)).toBe(true);
+    const listedFolders = toolData(
+      await client.callTool({ name: 'list_folders', arguments: {} }),
+    ) as { items: Array<Record<string, unknown>> };
+    const listedFolder = listedFolders.items.find((item) => item['id'] === folder.id);
+    expect(listedFolder).toMatchObject({ id: folder.id, title: 'MCP Journey Folder' });
+    expect(listedFolder).not.toHaveProperty('status');
 
     const created = await client.callTool({
       name: 'create_task',

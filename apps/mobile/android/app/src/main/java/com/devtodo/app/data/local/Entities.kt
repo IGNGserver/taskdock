@@ -65,6 +65,8 @@ data class FolderEntity(
     val updatedAt: String,
     val deletedAt: String? = null,
     val pendingSync: Boolean = false,
+    // Legacy Room schema columns kept unchanged for rollback/compatibility.
+    // New folder UI, ordering and sync payloads ignore these fields.
     val status: TaskStatus = TaskStatus.TODO,
     val completedAt: String? = null,
 )

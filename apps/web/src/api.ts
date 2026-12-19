@@ -307,6 +307,7 @@ async function requestNetworkBound<T>(
     for (const [key, value] of previousHeaders) headers.set(key, value);
   }
   headers.set('Accept', 'application/json');
+  headers.set('X-TaskDock-Folder-Model', 'stateless-v1');
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
   else headers.delete('Authorization');
