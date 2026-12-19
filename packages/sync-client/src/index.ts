@@ -253,6 +253,7 @@ export interface SyncTransport {
 }
 
 export interface PushResult {
+  protocolVersion?: number;
   results: Array<{
     mutationId: string;
     status: 'applied' | 'conflict' | 'rejected';
@@ -261,6 +262,7 @@ export interface PushResult {
   }>;
 }
 export interface PullResult {
+  protocolVersion?: number;
   changes: Array<{
     seq: string;
     entityType: string;
@@ -309,6 +311,8 @@ export interface V2SnapshotResult {
 }
 
 export interface V2SyncTransport {
+  /** Runs before reading or replaying a workspace, including conflict recovery. */
+  verify?(): Promise<void>;
   push(request: {
     protocolVersion: 2;
     clientId: string;
@@ -371,13 +375,13 @@ export async function convertV1OutboxForV2(db: DevTodoDatabase): Promise<Upgrade
         reason = '归档机制已移除，v1 恢复操作不再可用';
       } else if (item.command === 'project.reorder' || item.command === 'task.reorder') {
         reason = 'v1 整组重排无法安全猜测 v2 混合状态锚点';
-      } else if (item.command === 'task.create') {
+      } else if (item.command === 'task.create' && 'projectId' in item.payload) {
         command = 'task.create';
         payload = {
           parentFolderId: item.payload['projectId'] ?? null,
           title: item.payload['title'],
         };
-      } else if (item.command === 'task.update') {
+      } else if (item.command === 'task.update' && 'projectId' in item.payload) {
         command = 'task.update';
         payload = {
           title: item.payload['title'],
@@ -430,7 +434,8 @@ export async function convertV1OutboxForV2(db: DevTodoDatabase): Promise<Upgrade
         });
         continue;
       }
-      await db.outbox.update(item.id!, { command, payload });
+      if (command !== item.command || JSON.stringify(payload) !== JSON.stringify(item.payload))
+        await db.outbox.update(item.id!, { command, payload });
     }
     await db.syncMeta.put({ key: 'v1OutboxConverted', value: new Date().toISOString() });
     // Persist the typed upgrade queue so the settings UI can render the reason
@@ -1267,6 +1272,38 @@ export class SyncEngine {
  * upgrade never drops v1 records; callers can convert commands before handing
  * them to this engine and leave anything unsafe visible for export. */
 export class V2SyncEngine {
+  private phase: 'verify' | 'preview' | 'bootstrap' | 'pull' | 'push' = 'verify';
+  private progress: { page: number; total: number } | null = null;
+  private failure: unknown;
+  private readonly timings = new Map<string, number>();
+
+  getProgress() {
+    return {
+      phase: this.phase,
+      pages: this.progress,
+      failure: this.failure,
+      milliseconds: Object.fromEntries(this.timings),
+    };
+  }
+
+  private async measure<T>(
+    phase: V2SyncEngine['phase'] | 'apply',
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    if (phase !== 'apply') {
+      this.phase = phase;
+      this.setState('syncing');
+    }
+    const start = performance.now();
+    try {
+      return await operation();
+    } finally {
+      this.timings.set(
+        phase,
+        Math.round((this.timings.get(phase) ?? 0) + performance.now() - start),
+      );
+    }
+  }
   private state: SyncState = 'idle';
   private syncPromise: Promise<void> | null = null;
   private readonly listeners = new Set<(state: SyncState) => void>();
@@ -1312,17 +1349,29 @@ export class V2SyncEngine {
 
   async sync(): Promise<void> {
     if (this.syncPromise) return this.syncPromise;
-    this.syncPromise = this.run().finally(() => (this.syncPromise = null));
+    // Serialize immutable snapshot resumes across tabs sharing this IndexedDB.
+    const run =
+      typeof navigator !== 'undefined' && navigator.locks
+        ? navigator.locks.request(`sync:${this.db.name}`, () => this.run())
+        : this.run();
+    this.syncPromise = Promise.resolve(run)
+      .then(() => undefined)
+      .finally(() => (this.syncPromise = null));
     return this.syncPromise;
   }
 
   private async run(): Promise<void> {
+    this.timings.clear();
+    this.progress = null;
+    this.failure = undefined;
+    this.phase = 'verify';
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       this.setState('offline');
       return;
     }
     this.setState('syncing');
     try {
+      if (this.transport.verify) await this.measure('verify', () => this.transport.verify!());
       const upgradePending = await convertV1OutboxForV2(this.db);
       const readInvalidation = await this.db.syncMeta.get('v2:read-invalidated');
       if (upgradePending.length)
@@ -1347,14 +1396,18 @@ export class V2SyncEngine {
       let uploaded = false;
       while (hasMore) {
         try {
-          const pulled = await this.transport.pull(cursor, 500);
+          const pulled = await this.measure('pull', () => this.transport.pull(cursor, 500));
           if (
+            (pulled.protocolVersion !== undefined && pulled.protocolVersion !== 2) ||
+            !Array.isArray(pulled.changes) ||
+            typeof pulled.hasMore !== 'boolean' ||
+            typeof pulled.nextCursor !== 'string' ||
             !/^\d+$/.test(pulled.nextCursor) ||
             BigInt(pulled.nextCursor) < BigInt(cursor) ||
             (pulled.hasMore && pulled.nextCursor === cursor)
           )
             throw new Error('增量游标未正确前进');
-          await this.applyChanges(pulled.changes, pulled.nextCursor);
+          await this.measure('apply', () => this.applyChanges(pulled.changes, pulled.nextCursor));
           cursor = pulled.nextCursor;
           hasMore = pulled.hasMore;
           if (!hasMore && readInvalidation) {
@@ -1382,8 +1435,10 @@ export class V2SyncEngine {
       // Let remote reads run before uploads. Each bounded batch gets a turn;
       // later rounds/polling continue any remaining Outbox without giant POSTs.
       const conflicts = (await this.db.conflicts.toArray()).filter((row) => !row.resolvedAt).length;
+      await this.db.syncMeta.put({ key: 'v2:verified', value: String(Date.now()) });
       this.setState(conflicts ? 'conflict' : 'idle');
     } catch (error) {
+      this.failure = error;
       this.setState(
         error instanceof TypeError ||
           (error instanceof Error && /network|fetch/i.test(error.message))
@@ -1402,50 +1457,75 @@ export class V2SyncEngine {
     let bytes = 0;
     for (const item of ordered) {
       if (item.nextAttemptAt > Date.now()) break;
+      // Receipts are keyed by owner + original client + mutation. A restored
+      // outbox must not acquire the new tab's client id on replay.
+      if (pending.length && item.clientId !== pending[0]!.clientId) break;
       const size = new TextEncoder().encode(JSON.stringify(item.payload)).byteLength + 512;
       if (pending.length && (pending.length >= 100 || bytes + size > 256_000)) break;
       pending.push(item);
       bytes += size;
     }
     if (!pending.length) return false;
-    const response = await this.transport.push({
-      protocolVersion: 2,
-      clientId: this.clientId,
-      mutations: pending.map((item) => ({
-        mutationId: item.mutationId,
-        command: item.command,
-        entityId: item.entityId,
-        baseVersion: item.baseVersion,
-        occurredAt: item.occurredAt,
-        payload: item.payload,
-      })),
-    });
-    for (const result of response.results) {
-      const item = pending.find((candidate) => candidate.mutationId === result.mutationId);
-      if (!item?.id) continue;
-      if (result.status === 'applied') await this.db.outbox.delete(item.id);
-      else if (result.status === 'conflict') {
-        await this.db.conflicts.add({
+    const response = await this.measure('push', () =>
+      this.transport.push({
+        protocolVersion: 2,
+        clientId: pending[0]!.clientId,
+        mutations: pending.map((item) => ({
           mutationId: item.mutationId,
           command: item.command,
-          entityType: entityTypeForV2Command(item.command, item.payload),
           entityId: item.entityId,
-          local: item.payload,
-          server: result.error?.details ?? null,
-          createdAt: new Date().toISOString(),
-        });
-        await this.db.outbox.update(item.id, {
-          attempts: item.attempts + 1,
-          nextAttemptAt: Number.MAX_SAFE_INTEGER,
-          lastError: result.error?.code ?? 'VERSION_CONFLICT',
-        });
-      } else
-        await this.db.outbox.update(item.id, {
-          attempts: item.attempts + 1,
-          nextAttemptAt: Number.MAX_SAFE_INTEGER,
-          lastError: result.error?.code ?? 'MUTATION_REJECTED',
-        });
+          baseVersion: item.baseVersion,
+          occurredAt: item.occurredAt,
+          payload: Object.fromEntries(
+            Object.entries(item.payload).filter(([key]) => !key.startsWith('__local')),
+          ),
+        })),
+      }),
+    );
+    // Incomplete or duplicated receipts are ambiguous. Do not retire any intent.
+    if (
+      (response.protocolVersion !== undefined && response.protocolVersion !== 2) ||
+      !Array.isArray(response.results) ||
+      response.results.length !== pending.length ||
+      new Set(response.results.map((result) => result.mutationId)).size !== pending.length ||
+      response.results.some(
+        (result) =>
+          !['applied', 'rejected', 'conflict'].includes(result.status) ||
+          !pending.some((item) => item.mutationId === result.mutationId),
+      )
+    ) {
+      throw new Error('中枢回执不完整，已保留待同步操作');
     }
+    await this.db.transaction('rw', this.db.outbox, this.db.conflicts, async () => {
+      for (const result of response.results) {
+        const item = pending.find((candidate) => candidate.mutationId === result.mutationId);
+        if (!item?.id) continue;
+        if ((await this.db.outbox.get(item.id))?.mutationId !== item.mutationId) continue;
+        if (result.status === 'applied') await this.db.outbox.delete(item.id);
+        else if (result.status === 'conflict') {
+          await this.db.conflicts.add({
+            mutationId: item.mutationId,
+            command: item.command,
+            entityType: entityTypeForV2Command(item.command, item.payload),
+            entityId: item.entityId,
+            local: item.payload,
+            server: result.error?.details ?? null,
+            createdAt: new Date().toISOString(),
+          });
+          await this.db.outbox.update(item.id, {
+            attempts: item.attempts + 1,
+            nextAttemptAt: Number.MAX_SAFE_INTEGER,
+            lastError: result.error?.code ?? 'VERSION_CONFLICT',
+          });
+        } else
+          await this.db.outbox.update(item.id, {
+            attempts: item.attempts + 1,
+            nextAttemptAt: Number.MAX_SAFE_INTEGER,
+            lastError: result.error?.code ?? 'MUTATION_REJECTED',
+          });
+      }
+    });
+    this.dataChanged();
     return true;
   }
 
@@ -1513,6 +1593,9 @@ export class V2SyncEngine {
       async () => {
         const table = v2EntityTable(this.db, conflict.entityType);
         if (!table) throw new Error(`未知同步实体: ${conflict.entityType}`);
+        if (server['deletedAt']) throw new Error('该记录已删除，请先导出本地改动');
+        if ((await this.db.outbox.get(item.id!))?.mutationId !== item.mutationId)
+          throw new Error('本地操作已变化，请重新核对');
         await table.put(server as never);
         const beforeImage = await captureLocalStateImage(
           this.db,
@@ -1550,6 +1633,7 @@ export class V2SyncEngine {
         await this.db.conflicts.update(conflictId, { resolvedAt: new Date().toISOString() });
       },
     );
+    this.dataChanged();
   }
 
   private async discardWithAuthoritativeSnapshot(
@@ -1559,9 +1643,9 @@ export class V2SyncEngine {
     const all = await this.db.outbox.orderBy('id').toArray();
     const discarded = conflictMutationClosure(item, all, includeEntityDependents);
     const discardedIds = new Set(discarded.map((candidate) => candidate.mutationId));
-    const remaining = all.filter((candidate) => !discardedIds.has(candidate.mutationId));
     let snapshot: V2SnapshotResult;
     try {
+      await this.transport.verify?.();
       snapshot = await this.transport.snapshot();
     } catch (error) {
       throw new Error('无法取得服务端权威快照；本地改动和待同步记录均未丢弃', {
@@ -1588,11 +1672,15 @@ export class V2SyncEngine {
         this.db.syncMeta,
       ],
       async () => {
+        const current = await this.db.outbox.orderBy('id').toArray();
+        if (JSON.stringify(current) !== JSON.stringify(all))
+          throw new Error('待同步队列已变化，请核对后重试');
+        await checkSnapshot(this.db, snapshot);
         await replaceV2Snapshot(this.db, snapshot);
-        await this.db.outbox.clear();
+        const remaining = current.filter((candidate) => !discardedIds.has(candidate.mutationId));
+        await this.db.outbox.bulkDelete(discarded.map((candidate) => candidate.id!));
         for (const pending of remaining) {
-          await this.db.outbox.put(pending);
-          if (pending.afterImage) await applyLocalStateImage(this.db, pending.afterImage);
+          if (pending.afterImage) await replayV2Image(this.db, pending.afterImage);
         }
         const now = new Date().toISOString();
         const conflicts = await this.db.conflicts.toArray();
@@ -1626,6 +1714,7 @@ export class V2SyncEngine {
         this.db.syncMeta,
       ],
       async () => {
+        await checkSnapshot(this.db, snapshot);
         const pending = await this.db.outbox.orderBy('id').toArray();
         await Promise.all([
           this.db.folders.clear(),
@@ -1658,7 +1747,7 @@ export class V2SyncEngine {
         await this.db.syncMeta.bulkDelete(['v2:bootstrap', ...pageKeys]);
         for (const item of pending) {
           if (item.id !== undefined) await this.db.outbox.put(item);
-          if (item.afterImage) await applyLocalStateImage(this.db, item.afterImage);
+          if (item.afterImage) await replayV2Image(this.db, item.afterImage);
         }
       },
     );
@@ -1687,9 +1776,28 @@ export class V2SyncEngine {
       ],
       async () => {
         const pending = await this.db.outbox.orderBy('id').toArray();
+        if (nextCursor !== undefined) await checkCursor(this.db, nextCursor);
+        const owner = (await this.db.syncMeta.get('ownerId'))?.value;
         for (const change of changes) {
           const table = v2EntityTable(this.db, change.entityType);
-          if (!table) continue;
+          if (
+            !table ||
+            !['delete', 'upsert'].includes(change.operation) ||
+            !Number.isSafeInteger(change.entityVersion) ||
+            !change.entityId ||
+            (isRecord(change.snapshot) &&
+              change.snapshot['version'] !== undefined &&
+              change.snapshot['version'] !== change.entityVersion) ||
+            (change.operation === 'upsert' && !isRecord(change.snapshot)) ||
+            (isRecord(change.snapshot) &&
+              owner &&
+              change.snapshot['ownerId'] !== undefined &&
+              change.snapshot['ownerId'] !== owner) ||
+            (isRecord(change.snapshot) &&
+              change.entityType !== 'settings' &&
+              change.snapshot['id'] !== change.entityId)
+          )
+            throw new Error('无法识别中枢变更，已保留原同步位置');
           const current = await table.get(change.entityId);
           // Out-of-order or replayed changes must never roll a newer local row
           // back. The pull cursor normally prevents this, but a retried or
@@ -1698,16 +1806,20 @@ export class V2SyncEngine {
             isRecord(current) &&
             typeof current['version'] === 'number' &&
             Number.isFinite(current['version']) &&
-            current['version'] > change.entityVersion
+            !current['pendingSync'] &&
+            (current['version'] > change.entityVersion ||
+              (current['version'] === change.entityVersion &&
+                current['deletedAt'] &&
+                change.operation !== 'delete'))
           )
             continue;
           if (change.operation === 'delete') {
-            if (isRecord(change.snapshot)) {
-              await table.put(change.snapshot as never);
-            } else if (isRecord(current)) {
+            if (isRecord(change.snapshot) || isRecord(current)) {
               await table.put({
-                ...current,
-                deletedAt: new Date().toISOString(),
+                ...(isRecord(change.snapshot) ? change.snapshot : (current as object)),
+                deletedAt:
+                  (isRecord(change.snapshot) && change.snapshot['deletedAt']) ||
+                  new Date().toISOString(),
                 version: change.entityVersion,
               } as never);
             }
@@ -1715,7 +1827,7 @@ export class V2SyncEngine {
         }
         // P1-12: Protect unconfirmed local optimistic state by re-applying active after-images
         for (const item of pending) {
-          if (item.afterImage) await applyLocalStateImage(this.db, item.afterImage);
+          if (item.afterImage) await replayV2Image(this.db, item.afterImage);
         }
         if (nextCursor !== undefined)
           await this.db.syncMeta.put({ key: 'v2:cursor', value: nextCursor });
@@ -1726,53 +1838,67 @@ export class V2SyncEngine {
 
   private async bootstrap(restarted = false): Promise<string> {
     if (!this.transport.beginBootstrap || !this.transport.bootstrapPage) {
-      const snapshot = await this.transport.snapshot();
+      const snapshot = await this.measure('bootstrap', () => this.transport.snapshot());
       await this.applySnapshot(snapshot);
       this.dataChanged();
       return snapshot.cursor;
     }
     const saved = await this.db.syncMeta.get('v2:bootstrap');
-    let progress = saved
-      ? (JSON.parse(saved.value) as { manifest: V2BootstrapManifest; page: number })
-      : null;
+    let progress: { manifest: V2BootstrapManifest; page: number } | null = null;
+    if (saved) {
+      try {
+        const stored = JSON.parse(saved.value);
+        if (
+          validManifest(stored?.manifest) &&
+          Number.isInteger(stored.page) &&
+          stored.page >= 0 &&
+          stored.page <= stored.manifest.pageCount
+        )
+          progress = stored;
+      } catch {
+        // Discard only corrupt progress below. Never prune the only local copy based on it.
+      }
+    }
     if (!progress) {
       let manifest: V2BootstrapManifest;
       try {
         if (this.transport.preview) {
-          const preview = await this.transport.preview();
+          const preview = await this.measure('preview', () => this.transport.preview!());
           if (preview.complete !== false) throw new Error('预览不能作为完整快照');
           await this.applyChanges(preview.changes);
         }
-        manifest = await this.transport.beginBootstrap();
+        manifest = await this.measure('bootstrap', () => this.transport.beginBootstrap!());
       } catch (error) {
         // Only a positively missing route permits the older full snapshot.
         // Network failures and malformed new-protocol replies keep their error.
         if (!isRecord(error) || error['status'] !== 404) throw error;
-        const snapshot = await this.transport.snapshot();
+        const snapshot = await this.measure('bootstrap', () => this.transport.snapshot());
         await this.applySnapshot(snapshot);
         this.dataChanged();
         return snapshot.cursor;
       }
-      if (
-        manifest.protocolVersion !== 2 ||
-        !/^\d+$/.test(manifest.cursor) ||
-        !Number.isInteger(manifest.pageCount) ||
-        manifest.pageCount < 1
-      )
-        throw new Error('快照清单无效');
+      if (!validManifest(manifest)) throw new Error('快照清单无效');
+      await checkCursor(this.db, manifest.cursor);
       progress = { manifest, page: 0 };
-      await this.db.syncMeta.put({ key: 'v2:bootstrap', value: JSON.stringify(progress) });
+      await this.db.transaction('rw', this.db.syncMeta, async () => {
+        await this.db.syncMeta.where('key').startsWith('v2:seen:').delete();
+        await this.db.syncMeta.put({ key: 'v2:bootstrap', value: JSON.stringify(progress) });
+      });
     }
     const { manifest } = progress;
     try {
       for (let page = progress.page; page < manifest.pageCount; page++) {
-        const batch = await this.transport.bootstrapPage(manifest.snapshotId, page);
+        this.progress = { page: page + 1, total: manifest.pageCount };
+        const batch = await this.measure('bootstrap', () =>
+          this.transport.bootstrapPage!(manifest.snapshotId, page),
+        );
         if (
           batch.snapshotId !== manifest.snapshotId ||
           batch.cursor !== manifest.cursor ||
           batch.page !== page ||
           batch.pageCount !== manifest.pageCount ||
           batch.protocolVersion !== 2 ||
+          !Array.isArray(batch.changes) ||
           batch.nextPage !== (page + 1 < manifest.pageCount ? page + 1 : null) ||
           batch.changes.some(
             (change) =>
@@ -1782,24 +1908,39 @@ export class V2SyncEngine {
           )
         )
           throw new Error('快照页面无效，已保留加载进度');
-        await this.db.transaction('rw', this.db.tables, async () => {
-          await this.applyChanges(batch.changes, undefined, false);
-          await this.db.syncMeta.put({
-            key: `v2:seen:${page}`,
-            value: JSON.stringify(
-              batch.changes.map((change) => `${change.entityType}:${change.entityId}`),
-            ),
-          });
-          await this.db.syncMeta.put({
-            key: 'v2:bootstrap',
-            value: JSON.stringify({ manifest, page: page + 1 }),
-          });
-        });
+        await this.measure('apply', () =>
+          this.db.transaction('rw', this.db.tables, async () => {
+            await checkCursor(this.db, manifest.cursor);
+            await checkProgress(this.db, manifest, page);
+            await this.applyChanges(batch.changes, undefined, false);
+            await this.db.syncMeta.put({
+              key: `v2:seen:${page}`,
+              value: JSON.stringify(
+                batch.changes.map((change) => `${change.entityType}:${change.entityId}`),
+              ),
+            });
+            await this.db.syncMeta.put({
+              key: 'v2:bootstrap',
+              value: JSON.stringify({ manifest, page: page + 1 }),
+            });
+          }),
+        );
         this.dataChanged();
       }
       await this.db.transaction('rw', this.db.tables, async () => {
+        await checkCursor(this.db, manifest.cursor);
+        await checkProgress(this.db, manifest, manifest.pageCount);
         const seen = new Set<string>();
         const pages = await this.db.syncMeta.where('key').startsWith('v2:seen:').toArray();
+        const pageKeys = new Set(pages.map((row) => row.key));
+        if (
+          pages.length !== manifest.pageCount ||
+          pages.some((_, i) => !pageKeys.has(`v2:seen:${i}`))
+        ) {
+          throw Object.assign(new Error('快照页记录不完整，需重新获取'), {
+            code: 'SYNC_CURSOR_EXPIRED',
+          });
+        }
         for (const row of pages) for (const key of JSON.parse(row.value) as string[]) seen.add(key);
         for (const type of [
           'folder',
@@ -1818,7 +1959,7 @@ export class V2SyncEngine {
           await table.bulkDelete(removed.map((row) => (row as { id: string }).id));
         }
         for (const item of await this.db.outbox.toArray())
-          if (item.afterImage) await applyLocalStateImage(this.db, item.afterImage);
+          if (item.afterImage) await replayV2Image(this.db, item.afterImage);
         await this.db.projects.clear();
         await this.db.syncMeta.put({ key: 'v2:cursor', value: manifest.cursor });
         await this.db.syncMeta.bulkDelete(['v2:bootstrap', ...pages.map((row) => row.key)]);
@@ -1827,8 +1968,13 @@ export class V2SyncEngine {
       return manifest.cursor;
     } catch (error) {
       if (!restarted && isCursorExpired(error)) {
-        const keys = await this.db.syncMeta.where('key').startsWith('v2:seen:').primaryKeys();
-        await this.db.syncMeta.bulkDelete(['v2:bootstrap', ...keys]);
+        await this.db.transaction('rw', this.db.syncMeta, async () => {
+          const latest = await this.db.syncMeta.get('v2:bootstrap');
+          if (!latest || JSON.parse(latest.value).manifest.snapshotId !== manifest.snapshotId)
+            throw new Error('另一窗口正在同步，请稍后重试');
+          const keys = await this.db.syncMeta.where('key').startsWith('v2:seen:').primaryKeys();
+          await this.db.syncMeta.bulkDelete(['v2:bootstrap', ...keys]);
+        });
         return this.bootstrap(true);
       }
       throw error;
@@ -1885,6 +2031,17 @@ export async function applyLocalStateImage(
     const table = imageTable(db, row.table);
     if (row.value === null) await table.delete(row.id);
     else await table.put(row.value as never);
+  }
+}
+
+/** Keep the intent for conflict handling, but never overlay a live row on a tombstone. */
+export async function replayV2Image(db: DevTodoDatabase, image: LocalStateImage): Promise<void> {
+  for (const row of image.rows) {
+    const table = imageTable(db, row.table);
+    const current = await table.get(row.id);
+    if (isRecord(current) && current['deletedAt']) continue;
+    if (row.value === null) await table.delete(row.id);
+    else await table.put(row.value);
   }
 }
 
@@ -2618,7 +2775,52 @@ function remapNestedValue(
   return { value: changed ? next : value, changed };
 }
 
+function validManifest(value: V2BootstrapManifest | undefined): value is V2BootstrapManifest {
+  return (
+    value?.protocolVersion === 2 &&
+    typeof value.snapshotId === 'string' &&
+    value.snapshotId.length > 0 &&
+    typeof value.cursor === 'string' &&
+    /^\d+$/.test(value.cursor) &&
+    Number.isSafeInteger(value.pageCount) &&
+    value.pageCount > 0
+  );
+}
+
+async function checkProgress(db: DevTodoDatabase, manifest: V2BootstrapManifest, page: number) {
+  const current = await db.syncMeta.get('v2:bootstrap');
+  const value = current && JSON.parse(current.value);
+  if (!value || value.manifest?.snapshotId !== manifest.snapshotId || value.page !== page)
+    throw new Error('本机同步进度已变化，请稍后重试');
+}
+
+async function checkCursor(db: DevTodoDatabase, cursor: string): Promise<void> {
+  const previous = (await db.syncMeta.get('v2:cursor'))?.value;
+  if (
+    typeof cursor !== 'string' ||
+    !/^\d+$/.test(cursor) ||
+    (previous && BigInt(previous) > BigInt(cursor))
+  ) {
+    throw Object.assign(new Error('中枢历史回退，请核对中枢及备份。已暂停同步'), {
+      details: { reason: 'cursor_ahead' },
+    });
+  }
+}
+
+async function checkSnapshot(db: DevTodoDatabase, snapshot: V2SnapshotResult) {
+  await checkCursor(db, snapshot.cursor);
+  const owner = (await db.syncMeta.get('ownerId'))?.value;
+  if (!snapshot.settings || (owner && snapshot.settings.ownerId !== owner))
+    throw new Error('快照与本地账户不匹配，已保留本地工作区');
+}
+
 function isCursorExpired(error: unknown): boolean {
+  if (
+    isRecord(error) &&
+    isRecord(error['details']) &&
+    (error['details']['reason'] === 'cursor_ahead' || error['details']['scope'] === 'directory')
+  )
+    return false;
   return (
     (typeof error === 'object' &&
       error !== null &&

@@ -19,6 +19,32 @@ class MutationGuardsTest {
     )
 
     @Test
+    fun siblingCapturesShareProtectionButNotDependencies() {
+        val first = item("a", 1).copy(command = "task.create", payloadJson = """{"datePointId":"today"}""")
+        val second = first.copy(id = 2, mutationId = "b", entityId = "b")
+        val edit = item("edit", 3).copy(command = "taskStep.create", payloadJson = """{"taskId":"a"}""")
+        val guards = listOf(
+            SyncGuardEntity("a", "task", "a"),
+            SyncGuardEntity("b", "task", "b"),
+            SyncGuardEntity("a", "timePoint", "today"),
+            SyncGuardEntity("b", "timePoint", "today"),
+            SyncGuardEntity("edit", "taskStep", "step"),
+        )
+        assertEquals(setOf("a", "edit"), mutationClosure(listOf(first, second, edit), guards, setOf("a")))
+        assertEquals(setOf("task" to "a"), writeTargets(first, guards.filter { it.mutationId == "a" }))
+    }
+
+    @Test
+    fun conflictVersionsAndReconciliationHaveNoGuessedFallback() {
+        val current = conflictSnapshot("""{"details":{"server":{"id":"a","version":5}}}""")
+        assertEquals("5", current?.get("version").toString())
+        assertEquals(null, conflictSnapshot("""{"code":"VERSION_CONFLICT"}"""))
+        val rejected = item("a", 1).copy(lastError = "TERMINAL:bad title")
+        assertEquals(true, rejected.needsReconciliation())
+        assertEquals(false, rejected.copy(lastError = RECONCILED + "bad title").needsReconciliation())
+    }
+
+    @Test
     fun rejectedMutationClosureIncludesTransitiveDependantsOnly() {
         val items = listOf(item("create", 1), item("edit", 2), item("note", 3), item("unrelated", 4))
         val guards = listOf(

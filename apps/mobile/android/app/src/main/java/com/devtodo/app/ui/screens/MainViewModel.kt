@@ -18,6 +18,8 @@ import com.devtodo.app.data.sync.SyncOutcome
 import com.devtodo.app.data.sync.SyncState
 import com.devtodo.app.data.sync.LoadProgress
 import com.devtodo.app.data.sync.MutationGuards
+import com.devtodo.app.data.sync.editableField
+import com.devtodo.app.widget.WidgetSyncWorker
 import com.devtodo.app.data.sync.RankSibling
 import com.devtodo.app.data.sync.appendRank
 import com.devtodo.app.data.sync.planSiblingRankMove
@@ -68,6 +70,8 @@ class MainViewModel(
 
     private val _syncState = MutableStateFlow(syncEngine.syncState.value)
     val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
+    private val _hubInfo = MutableStateFlow<String?>(null)
+    val hubInfo = _hubInfo.asStateFlow()
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
     private val _loadProgress = MutableStateFlow(LoadProgress())
@@ -97,7 +101,7 @@ class MainViewModel(
     private val taskDetailCache = java.util.concurrent.ConcurrentHashMap<String, TaskEntity>()
     private val noteCache = java.util.concurrent.ConcurrentHashMap<String, NoteEntity>()
 
-    private fun cacheKey(scope: String): String = "${authManager.ownerId ?: "anonymous"}:$scope"
+    private fun cacheKey(scope: String): String = "$boundNamespace:$scope"
 
     /** Page caches only accelerate a return; bound them so browsing stays flat. */
     private fun <T : Any> java.util.concurrent.ConcurrentHashMap<String, T>.putBounded(
@@ -123,7 +127,8 @@ class MainViewModel(
         noteCache.clear()
     }
     private var activePageKey: String? = null
-    private var foreground = false
+    @Volatile private var foreground = false
+    @Volatile private var availableNetwork = true
     private val ownerIdentity = MutableStateFlow(authManager.ownerId)
     private val databaseVersion = MutableStateFlow(0)
     private val currentOwnerId = combine(ownerIdentity, databaseVersion) { owner, _ -> owner }
@@ -132,10 +137,10 @@ class MainViewModel(
     private var engineObservers: Job? = null
     val hasCachedData = currentOwnerId.flatMapLatest { owner ->
         owner?.let { db.syncMetaDao().hasCache(it, "v2:sync_cursor:$it") } ?: flowOf(false)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), false)
     val lastConfirmedAt = currentOwnerId.flatMapLatest { owner ->
         owner?.let { db.syncMetaDao().observe("confirmed:$it").map { value -> value?.toLongOrNull() ?: 0L } } ?: flowOf(0L)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), 0L)
 
     private val appUpdateManager = AppUpdateManager(authManager.appContext)
     val appUpdateState: StateFlow<AppUpdateState> = appUpdateManager.state
@@ -145,7 +150,16 @@ class MainViewModel(
         if (isolateAccounts && (boundNamespace != authManager.databaseNamespace || boundSession != authManager.sessionKey)) {
             syncEngine.stop()
             db = authManager.scopedDatabase()
-            syncEngine = SyncEngine(db, api, authManager)
+            syncEngine = SyncEngine(db, api, authManager).also {
+                it.setForeground(foreground)
+                it.setNetworkAvailable(availableNetwork)
+            }
+            clearPageCaches()
+            _today.value = TodayRows()
+            _hubInfo.value = null
+            _pageLoads.value = emptyMap()
+            _directoryPages.value = emptyMap()
+            _loadProgress.value = LoadProgress()
             boundNamespace = authManager.databaseNamespace
             boundSession = authManager.sessionKey
             databaseVersion.value++
@@ -158,6 +172,7 @@ class MainViewModel(
                 _syncState.value = it
                 if (it == SyncState.AUTH_REQUIRED && !authManager.isLoggedIn) onLoggedOut()
             } }
+            launch { syncEngine.hubInfo.collect { _hubInfo.value = it } }
             launch { syncEngine.lastSyncError.collect { _lastSyncError.value = it } }
             launch { syncEngine.loadProgress.collect { _loadProgress.value = it } }
             launch { syncEngine.pageLoads.collect { _pageLoads.value = it } }
@@ -169,21 +184,21 @@ class MainViewModel(
         .flatMapLatest { ownerId ->
             ownerId?.let { db.projectDao().getAllProjectsFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val foldersV2: StateFlow<List<FolderEntity>> = currentOwnerId
         .flatMapLatest { ownerId -> ownerId?.let { db.folderDao().getAllFlow(it) } ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val treeTasksV2: StateFlow<List<TaskEntity>> = currentOwnerId
         .flatMapLatest { ownerId -> ownerId?.let { db.taskDao().getTreeTasksFlow(it) } ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val folderAggregates = combine(foldersV2, currentOwnerId.flatMapLatest { owner ->
         owner?.let { db.taskDao().locationsFlow(it) } ?: flowOf(emptyList())
     }) { folders, locations -> directoryAggregates(folders, locations) }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyMap())
 
     fun observeDirectory(parent: String?, limit: Int, pinnedIds: List<String>): Flow<List<TaskEntity>> = currentOwnerId.flatMapLatest { owner ->
         owner?.let { db.taskDao().directoryWindow(it, parent, limit, pinnedIds) } ?: flowOf(emptyList())
@@ -196,7 +211,9 @@ class MainViewModel(
                     page?.initialized == true -> {
                         // Older Android SQLite builds cap bind parameters at 999.
                         val chunks = (page.taskIds + pinnedIds).toList().chunked(800).ifEmpty { listOf(emptyList()) }
-                        combine(chunks.map { db.taskDao().directoryMembers(owner, parent, it) }) { rows -> rows.flatMap { it }.distinctBy { it.id } }
+                        val windows = chunks.map { db.taskDao().directoryMembers(owner, parent, it) } +
+                            db.taskDao().directoryWindow(owner, parent, cacheLimit, emptyList())
+                        combine(windows) { rows -> rows.flatMap { it }.distinctBy { it.id } }
                     }
                     else -> db.taskDao().directoryWindow(owner, parent, cacheLimit, pinnedIds)
                 }
@@ -207,17 +224,9 @@ class MainViewModel(
         directoryMembersCache[cacheKey("directory-members:${parent ?: "root"}")].orEmpty()
 
     fun observeDirectoryFolders(parent: String?): Flow<List<FolderEntity>> =
-        combine(currentOwnerId, directoryPages) { owner, pages -> owner to pages["directory:${parent ?: "root"}"] }
-            .flatMapLatest { (owner, page) ->
-                when {
-                    owner == null -> flowOf(emptyList())
-                    page?.initialized == true -> {
-                        val chunks = page.folderIds.toList().chunked(800).ifEmpty { listOf(emptyList()) }
-                        combine(chunks.map { db.folderDao().directoryMembers(owner, parent, it) }) { rows -> rows.flatMap { it }.distinctBy { it.id } }
-                    }
-                    else -> db.folderDao().getChildrenFlow(owner, parent)
-                }
-            }
+        currentOwnerId.flatMapLatest { owner ->
+            owner?.let { db.folderDao().getChildrenFlow(it, parent) } ?: flowOf(emptyList())
+        }
             .onEach { directoryFoldersCache.putBounded(cacheKey("directory-folders:${parent ?: "root"}"), it) }
 
     fun cachedDirectoryFolders(parent: String?): List<FolderEntity> =
@@ -245,60 +254,61 @@ class MainViewModel(
 
     val workflowsV2: StateFlow<List<WorkflowEntity>> = currentOwnerId
         .flatMapLatest { ownerId -> ownerId?.let { db.workflowDao().getActiveFlow(it) } ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val archiveOperationsV2: StateFlow<List<ArchiveOperationEntity>> = currentOwnerId
         .flatMapLatest { ownerId -> ownerId?.let { db.archiveOperationDao().getAllFlow(it) } ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val inboxTasks: StateFlow<List<TaskEntity>> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.taskDao().getInboxTasksFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val archivedTasks: StateFlow<List<TaskEntity>> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.taskDao().getArchivedTasksFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val unresolvedConflicts: StateFlow<List<ConflictEntity>> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.conflictDao().getUnresolvedConflictsFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val pendingOutboxItems: StateFlow<List<OutboxEntity>> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.outboxDao().getPendingItemsFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val activeTimePoints: StateFlow<List<TimePointEntity>> = currentOwnerId
         .flatMapLatest { ownerId -> ownerId?.let { db.timePointDao().getActiveTimePointsFlow(it) } ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val activeTimePointPlacements: StateFlow<List<PlacementEntity>> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.placementDao().getActivePlacementsFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val activeEvents: StateFlow<List<TimePointEntity>> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.timePointDao().getActiveEventsFlow(it) } ?: flowOf(emptyList())
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), emptyList())
 
     val settings: StateFlow<SettingsEntity?> = currentOwnerId
         .flatMapLatest { ownerId ->
             ownerId?.let { db.settingsDao().getSettingsFlow(it) } ?: flowOf(null)
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0), null)
 
-    private val _todayTasks = MutableStateFlow<List<Pair<TaskEntity, PlacementEntity>>>(emptyList())
-    val todayTasks: StateFlow<List<Pair<TaskEntity, PlacementEntity>>> = _todayTasks.asStateFlow()
+    data class TodayRows(val date: String? = null, val tasks: List<Pair<TaskEntity, PlacementEntity>> = emptyList())
+    private val _today = MutableStateFlow(TodayRows())
+    val today = _today.asStateFlow()
 
     private val _dataReady = MutableStateFlow(!authManager.isLoggedIn)
     val dataReady: StateFlow<Boolean> = _dataReady.asStateFlow()
@@ -366,7 +376,9 @@ class MainViewModel(
         if (!authManager.isLoggedIn) return
         if (sessionRestoreJob?.isActive == true) return
         sessionRestoreJob = viewModelScope.launch(Dispatchers.IO) {
+            val started = System.nanoTime()
             val restored = api.restoreSessionAsync()
+            android.util.Log.d("TaskDockSync", "stage=restore durationMs=${(System.nanoTime()-started)/1_000_000} restored=$restored")
             if (!isActive) return@launch
             withContext(Dispatchers.Main.immediate) {
                 when {
@@ -405,8 +417,9 @@ class MainViewModel(
         }
     }
 
-    fun onNetworkStateChanged(available: Boolean) {
-        syncEngine.setNetworkAvailable(available)
+    fun onNetworkStateChanged(available: Boolean, routeChanged: Boolean = false) {
+        availableNetwork = available
+        syncEngine.setNetworkAvailable(available, routeChanged)
         if (available && authManager.isLoggedIn) {
             restorePersistedSession(showOfflineMessage = false)
         }
@@ -436,7 +449,7 @@ class MainViewModel(
         todayLoadJob?.cancel()
         val ownerId = authManager.ownerId?.takeIf { it.isNotBlank() }
         if (ownerId == null) {
-            _todayTasks.value = emptyList()
+            _today.value = TodayRows()
             return
         }
 
@@ -446,8 +459,12 @@ class MainViewModel(
                     timeZone = TimeZone.getTimeZone(setting?.timezone ?: "Asia/Shanghai")
                 }.format(Date())
             }.flatMapLatest { (owner, date) ->
-                owner?.let { db.placementDao().scheduledTasksFlow(it, date) } ?: flowOf(emptyList())
-            }.collect { rows -> _todayTasks.value = rows.map { it.task to it.placement } }
+                owner?.let {
+                    db.placementDao().scheduledTasksFlow(it, date).map { rows ->
+                        TodayRows(date, rows.map { it.task to it.placement })
+                    }
+                } ?: flowOf(TodayRows())
+            }.collect { _today.value = it }
         }
 
         if (midnightRefreshJob?.isActive != true) {
@@ -458,7 +475,9 @@ class MainViewModel(
                     val nextDate = todayStr
                     if (nextDate != observedDate) {
                         observedDate = nextDate
+                        _today.value = TodayRows()
                         loadTodayData()
+                        if (foreground && activePageKey == "today") syncEngine.prioritizePage("today", force = true)
                     }
                 }
             }
@@ -691,6 +710,7 @@ class MainViewModel(
                     val ownerId = authManager.ownerId ?: error("登录状态已失效，请重新登录")
                     val normalized = title.trim()
                     require(normalized.isNotEmpty()) { "任务标题不能为空" }
+                    require(normalized.length <= 500) { "标题最多 500 字，请将长文本移到备注" }
                     if (parentFolderId != null) {
                         val folder = db.folderDao().getById(parentFolderId, ownerId)
                         require(folder != null && folder.archivedAt == null && folder.deletedAt == null) {
@@ -707,10 +727,7 @@ class MainViewModel(
                     val taskId = UUID.randomUUID().toString()
                     val noteId = UUID.randomUUID().toString()
                     val now = nowIso()
-                    val rank = appendRank(db.taskDao().getAllTreeTasks(ownerId).filter {
-                        it.parentFolderId == parentFolderId && it.status == TaskStatus.TODO &&
-                            it.archivedAt == null && it.deletedAt == null
-                    }.map { it.rank })
+                    val rank = appendRank(db.taskDao().captureRanks(ownerId, parentFolderId))
                     db.taskDao().upsertTask(TaskEntity(taskId, ownerId, null, null, normalized,
                         TaskStatus.TODO, TaskCategory.MISC, TaskPriority.NONE, rank, 1,
                         null, now, now, parentFolderId, null, null, null, true))
@@ -771,10 +788,7 @@ class MainViewModel(
                     val noteId = UUID.randomUUID().toString()
                     val sourceNote = db.noteDao().getNoteByTaskId(task.id, ownerId)
                     val sourceSteps = db.taskStepDao().getByTaskFlow(task.id, ownerId).first()
-                    val existingSiblings = db.taskDao().getAllTreeTasks(ownerId).filter {
-                        it.parentFolderId == task.parentFolderId && it.status == TaskStatus.TODO && it.deletedAt == null
-                    }
-                    val nextRank = appendRank(existingSiblings.map { it.rank })
+                    val nextRank = appendRank(db.taskDao().captureRanks(ownerId, task.parentFolderId))
                     val copy = task.copy(id = taskId, referenceId = null, status = TaskStatus.TODO, completedAt = null, archivedAt = null, archivedByOperationId = null, deletedAt = null, rank = nextRank, version = 1, createdAt = now, updatedAt = now, pendingSync = true)
                     db.taskDao().upsertTask(copy)
                     db.noteDao().upsertNote(NoteEntity(noteId, ownerId, taskId, sourceNote?.contentMarkdown ?: "", 1, now, now, null, true))
@@ -941,6 +955,10 @@ class MainViewModel(
     }
 
     suspend fun deleteFolderTreeV2(folderId: String, confirmationToken: String): Result<Unit> {
+        try {
+            syncEngine.ensureCompatible(force = true)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { return Result.failure(error) }
         val result = api.deleteV2Tree(folderId, confirmationToken)
         if (result.isSuccess) syncEngine.triggerSync()
         return result
@@ -1368,27 +1386,61 @@ class MainViewModel(
         }
     }
 
-    fun retryOutboxItem(item: OutboxEntity) {
+    fun retryOutboxItem(item: OutboxEntity, editedText: String? = null, onQueued: () -> Unit = {}) {
         viewModelScope.launch {
             try {
-                val ownerId = authManager.ownerId ?: error("登录状态已失效，请重新登录")
-                require(item.ownerId == ownerId) { "操作不属于当前账户" }
-                db.outboxDao().recordAttempt(item.id, ownerId, 0L, null)
+                db.withOwnerTransaction { owner ->
+                    require(db.outboxDao().getByMutationId(item.mutationId, owner) == item) { "队列已变化，请重新查看" }
+                    require(item.lastError?.startsWith("CONFLICT:") != true) { "请先处理版本冲突" }
+                    if (editedText == null) {
+                        // The acknowledgement may have been lost. Reuse the
+                        // original mutation ID and exactly the original payload.
+                        db.outboxDao().recordAttempt(item.id, owner, 0L, null)
+                        MutationGuards(db, api.json).track(item)
+                    } else {
+                        require(item.lastError?.startsWith("TERMINAL:") == true) { "只能修正已明确拒绝的操作" }
+                        replaceIntent(item, item.baseVersion, editedText)
+                    }
+                }
+                _messages.tryEmit("已重新排队，等待中枢确认")
+                onQueued()
                 syncEngine.triggerSync()
-                _messages.tryEmit("已重置并触发同步")
+            } catch (cancelled: CancellationException) { throw cancelled
             } catch (error: Exception) {
                 _messages.tryEmit(error.userMessage("重试失败"))
             }
         }
     }
 
-    fun discardOutboxItem(item: OutboxEntity) {
+    // Preserve queue order and all original guards. A replacement must never
+    // run behind an edit based on the original operation.
+    private suspend fun replaceIntent(item: OutboxEntity, base: Long?, editedText: String?) {
+        val payload = if (editedText == null) item.payloadJson else {
+            val field = item.editableField() ?: error("此操作不能直接编辑")
+            val value = if (field == "title") editedText.trim() else editedText
+            require(field != "title" || value.length in 1..500) { "标题需要 1 到 500 字" }
+            JsonObject(api.json.parseToJsonElement(item.payloadJson).jsonObject + (field to JsonPrimitive(value))).toString()
+        }
+        val replacement = item.copy(
+            mutationId = UUID.randomUUID().toString(), clientId = authManager.clientId, occurredAt = nowIso(),
+            payloadJson = payload, baseVersion = base, attempts = 0, nextAttemptAt = 0, lastError = null,
+        )
+        db.outboxDao().insert(replacement)
+        db.syncJournalDao().reassignGuards(item.mutationId, replacement.mutationId)
+        db.conflictDao().reassign(item.mutationId, replacement.mutationId, item.ownerId)
+        MutationGuards(db, api.json).track(replacement)
+    }
+
+    suspend fun discardPreview(item: OutboxEntity) = syncEngine.discardPreview(item)
+
+    fun discardOutboxItem(item: OutboxEntity, confirmed: List<OutboxEntity>) {
         viewModelScope.launch {
             try {
-                syncEngine.discardLocalMutation(item)
-                _messages.tryEmit("已丢弃操作")
+                syncEngine.discardLocalMutation(item, confirmed)
+                _messages.tryEmit("已按中枢快照恢复，移除 ${confirmed.size} 项本地操作")
+            } catch (cancelled: CancellationException) { throw cancelled
             } catch (error: Exception) {
-                _messages.tryEmit(error.userMessage("丢弃失败"))
+                _messages.tryEmit(error.userMessage("丢弃失败，已保留队列"))
             }
         }
     }
@@ -2425,108 +2477,47 @@ class MainViewModel(
         }
     }
 
-    /**
-     * Resolves an offline/sync conflict with a given strategy:
-     * - "server": accept server version and drop local mutation
-     * - "local": keep local payload and retry against updated server version
-     * - "merged": apply merged text/JSON payload and retry
-     * - "discard": drop local optimistic changes and mark resolved
-     */
+    suspend fun readConflictVersion(item: OutboxEntity) = syncEngine.readConflictVersion(item)
+
     fun resolveConflict(
         conflict: ConflictEntity,
-        strategy: String,
-        mergedPayloadJson: String? = null,
-        onComplete: ((Boolean) -> Unit)? = null,
+        compared: JsonObject,
+        editedText: String?,
+        onQueued: () -> Unit,
     ) {
         viewModelScope.launch {
             try {
-                if (strategy == "server" || strategy == "discard") {
-                    val ownerId = authManager.ownerId ?: error("登录状态已失效，请重新登录")
-                    require(conflict.ownerId == ownerId) { "冲突不属于当前账户" }
-                    val currentConflict = db.conflictDao().getById(conflict.id, ownerId)
-                        ?: error("冲突记录已不存在或已解决")
-                    val outboxItem = db.outboxDao().getByMutationId(currentConflict.mutationId, ownerId)
-                    if (outboxItem != null) {
-                        syncEngine.discardLocalMutation(outboxItem)
-                    } else {
-                        db.withTransaction {
-                            db.conflictDao().markResolved(currentConflict.id, ownerId, nowIso())
-                        }
-                    }
-                    syncEngine.triggerSync()
-                    _messages.tryEmit("已采用中枢快照并解决冲突")
-                    onComplete?.invoke(true)
-                    return@launch
-                }
                 db.withOwnerTransaction { ownerId ->
-                    require(conflict.ownerId == ownerId) { "冲突不属于当前账户" }
-                    val currentConflict = db.conflictDao().getById(conflict.id, ownerId)
-                        ?: error("冲突记录已不存在或已解决")
-                    val outboxItem = db.outboxDao().getByMutationId(currentConflict.mutationId, ownerId)
-
-                    val now = nowIso()
-                    val serverElement = try {
-                        val root = api.json.parseToJsonElement(currentConflict.serverJson)
-                        if (root is JsonObject && root["server"] is JsonObject) root["server"]!! else root
-                    } catch (_: Exception) {
-                        JsonNull
+                    require(conflict.ownerId == ownerId &&
+                        db.conflictDao().unresolved(conflict.mutationId, ownerId) == conflict) {
+                        "冲突已变化，请重新查看"
                     }
-
-                    when (strategy) {
-                        "local", "merged" -> {
-                            val serverObj = serverElement as? JsonObject
-                            val serverVersion = serverObj?.get("version")?.jsonPrimitive?.longOrNull
-                                ?: (outboxItem?.baseVersion ?: 1L) + 1L
-
-                            val nextPayloadJson = if (strategy == "merged" && !mergedPayloadJson.isNullOrBlank()) {
-                                mergedPayloadJson
-                            } else {
-                                currentConflict.localJson
-                            }
-
-                            if (outboxItem != null) {
-                                db.outboxDao().deleteByMutationId(outboxItem.mutationId, ownerId)
-                            }
-
-                            val newMutationId = UUID.randomUUID().toString()
-                            val nextOutbox = OutboxEntity(
-                                mutationId = newMutationId,
-                                clientId = authManager.clientId,
-                                ownerId = ownerId,
-                                command = currentConflict.command ?: "task.update",
-                                entityId = currentConflict.entityId,
-                                baseVersion = serverVersion,
-                                occurredAt = now,
-                                payloadJson = nextPayloadJson,
-                                attempts = 0,
-                                nextAttemptAt = System.currentTimeMillis(),
-                                lastError = null,
-                            )
-                            db.outboxDao().insert(nextOutbox)
-                            db.syncJournalDao().reassignGuards(currentConflict.mutationId, newMutationId)
-                            MutationGuards(db, api.json).track(nextOutbox)
-                            db.conflictDao().markResolved(currentConflict.id, ownerId, now)
-                        }
-                        else -> error("未知冲突解决策略: $strategy")
+                    val original = db.outboxDao().getByMutationId(conflict.mutationId, ownerId)
+                        ?: error("未找到原始操作，请重新核对")
+                    require(original.lastError?.startsWith("CONFLICT:") == true) { "操作已重新排队" }
+                    val version = (compared["version"] as? JsonPrimitive)?.longOrNull
+                    require(version != null && version > 0 && compared["deletedAt"].let { it == null || it == JsonNull }) {
+                        "中枢版本不可用或记录已删除，已保留本地内容"
                     }
+                    val identityKey = if (original.command == "note.update") "taskId" else "id"
+                    require((compared[identityKey] as? JsonPrimitive)?.contentOrNull.let { it == original.entityId ||
+                        (it == null && original.command == "settings.update") } &&
+                        (compared["ownerId"] as? JsonPrimitive)?.contentOrNull.let { it == null || it == ownerId }) {
+                        "中枢版本不属于此项，已保留本地内容"
+                    }
+                    replaceIntent(original, version, editedText)
                 }
+                _messages.tryEmit("已按核对的版本重新排队，等待中枢确认")
+                onQueued()
                 syncEngine.triggerSync()
-                _messages.tryEmit("已解决冲突并触发同步")
-                onComplete?.invoke(true)
-            } catch (error: CancellationException) {
-                throw error
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
-                _messages.tryEmit(error.userMessage("冲突解决失败"))
-                onComplete?.invoke(false)
+                _messages.tryEmit(error.userMessage("冲突处理失败，已保留本地内容"))
             }
         }
     }
 
-    /**
-     * Pull-to-refresh entry point for every list screen. Runs a full sync
-     * (push the outbox, then pull changes) and keeps the M3 indicator spinning
-     * until the hub answers; failures surface as a message, success is silent.
-     */
     fun pullRefresh() {
         if (_pullRefreshing.value) return
         if (!authManager.isLoggedIn) return
@@ -2535,12 +2526,7 @@ class MainViewModel(
             try {
                 val page = activePageKey
                 val outcome = withTimeoutOrNull(15_000L) {
-                    if (page?.startsWith("directory:") == true) {
-                        syncEngine.refreshDirectoryPage(page.removePrefix("directory:").takeUnless { it == "root" })
-                    } else {
-                        page?.let { syncEngine.prioritizePage(it, force = true) }
-                        syncEngine.triggerSync()
-                    }
+                    syncEngine.refreshVisible(page)
                 }
                 when (outcome) {
                     null -> _messages.tryEmit("刷新仍在后台继续，已保留当前内容")
@@ -2585,16 +2571,16 @@ class MainViewModel(
         sessionRestoreJob?.cancel()
         sessionRestoreJob = null
         bindAccount()
-        syncEngine.setNetworkAvailable(true)
+        syncEngine.setForeground(foreground)
+        syncEngine.setNetworkAvailable(availableNetwork)
         _authenticated.value = true
-        _dataReady.value = false
+        _dataReady.value = true
         loadTodayData()
         syncEngine.start()
         WidgetUpdater.refreshAll(authManager.appContext)
         viewModelScope.launch {
             WidgetPreviewPublisher.publishIfDue(authManager.appContext)
         }
-        syncNow()
     }
 
     fun onLoggedOut() {
@@ -2602,10 +2588,11 @@ class MainViewModel(
         sessionRestoreJob = null
         syncEngine.stop()
         _authenticated.value = false
+        activePageKey = null
         ownerIdentity.value = null
         todayLoadJob?.cancel()
         midnightRefreshJob?.cancel()
-        _todayTasks.value = emptyList()
+        _today.value = TodayRows()
         _dataReady.value = true
         clearPageCaches()
         WidgetUpdater.refreshAll(authManager.appContext)
@@ -2646,9 +2633,16 @@ class MainViewModel(
     }
 
     fun retryCurrentPage() {
-        activePageKey?.let { syncEngine.prioritizePage(it, force = true) }
-        onAppForeground()
-        pullRefresh()
+        if (syncState.value == SyncState.AUTH_REQUIRED) restorePersistedSession(true)
+        else pullRefresh()
+    }
+
+    fun setEmbeddedTask(taskId: String?) = syncEngine.setEmbeddedTask(taskId)
+    fun checkHubCompatibility() {
+        viewModelScope.launch {
+            val result = syncEngine.recheckCompatibility()
+            if (result is SyncOutcome.Failure) _messages.tryEmit(result.message)
+        }
     }
     fun prioritizeDirectory(folderId: String?) { activatePage("directory:${folderId ?: "root"}") }
     fun loadMoreDirectory(folderId: String?) {
@@ -2662,71 +2656,46 @@ class MainViewModel(
         }
     }
 
+    /** Null means untouched. An explicit empty note is an intentional edit. */
     suspend fun saveTaskDetails(
         task: TaskEntity,
-        title: String,
-        markdownContent: String
+        title: String?,
+        markdownContent: String?,
+        expectedNote: NoteEntity?,
+        expectedSession: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             db.withOwnerTransaction { ownerId ->
-                require(task.ownerId == ownerId) { "任务不属于当前账户" }
+                require(expectedSession == authManager.sessionKey && task.ownerId == ownerId) { "账户或中枢已变化" }
                 val current = db.taskDao().getTaskById(task.id, ownerId) ?: error("任务已不存在")
-                val normalizedTitle = title.trim()
-                require(normalizedTitle.isNotEmpty()) { "任务标题不能为空" }
                 val now = nowIso()
-
-                if (normalizedTitle != current.title) {
-                    db.taskDao().upsertTask(
-                        current.copy(
-                            title = normalizedTitle,
-                            version = current.version + 1,
-                            updatedAt = now,
-                            pendingSync = true,
-                        ),
-                    )
-                    syncEngine.recordLocalMutation(
-                        command = "task.update",
-                        entityId = current.id,
-                        baseVersion = current.version,
-                        payload = mapOf("title" to normalizedTitle),
-                        ownerId = ownerId,
-                    )
+                val normalizedTitle = title?.trim()
+                if (normalizedTitle != null && normalizedTitle != current.title) {
+                    require(normalizedTitle.length in 1..500) { "标题需要 1 到 500 字" }
+                    require(task.version == current.version && task.title == current.title) {
+                        "任务已变化，已保留编辑，请核对后再保存"
+                    }
+                    db.taskDao().upsertTask(current.copy(title = normalizedTitle, version = current.version + 1,
+                        updatedAt = now, pendingSync = true))
+                    syncEngine.recordLocalMutation("task.update", current.id, current.version,
+                        mapOf("title" to normalizedTitle), ownerId)
                 }
-
-                val existingNote = db.noteDao().getNoteByTaskId(current.id, ownerId)
-                require(existingNote != null || markdownContent.isBlank()) { "备注尚未加载，请连接中枢后重试" }
-                if (existingNote?.contentMarkdown != markdownContent &&
-                    (existingNote != null || markdownContent.isNotBlank())
-                ) {
-                    val note = (existingNote ?: NoteEntity(
-                        id = UUID.randomUUID().toString(),
-                        ownerId = ownerId,
-                        taskId = current.id,
-                        contentMarkdown = "",
-                        version = 0,
-                        createdAt = now,
-                        updatedAt = now,
-                    )).copy(
-                        contentMarkdown = markdownContent,
-                        version = existingNote?.version?.plus(1) ?: 1,
-                        updatedAt = now,
-                        pendingSync = true,
-                    )
-                    db.noteDao().upsertNote(note)
-                    syncEngine.recordLocalMutation(
-                        command = "note.update",
-                        entityId = current.id,
-                        // A task always has a server-side note at version 1;
-                        // use that version when this is the first local note
-                        // edit rather than sending a null baseVersion.
-                        baseVersion = existingNote?.version ?: 1,
-                        payload = mapOf("contentMarkdown" to markdownContent),
-                        ownerId = ownerId,
-                    )
+                if (markdownContent != null) {
+                    val existing = db.noteDao().getNoteByTaskId(current.id, ownerId)
+                        ?: error("备注尚未加载或已删除，已保留编辑")
+                    if (markdownContent != existing.contentMarkdown) {
+                        require(expectedNote != null && expectedNote.id == existing.id && expectedNote.version == existing.version &&
+                            expectedNote.contentMarkdown == existing.contentMarkdown) { "备注已变化，已保留编辑，请核对后再保存" }
+                        db.noteDao().upsertNote(existing.copy(contentMarkdown = markdownContent,
+                            version = existing.version + 1, updatedAt = now, pendingSync = true))
+                        syncEngine.recordLocalMutation("note.update", current.id, existing.version,
+                            mapOf("contentMarkdown" to markdownContent), ownerId)
+                    }
                 }
             }
-            loadTodayData()
             Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
             Result.failure(error)
         }
@@ -2811,14 +2780,27 @@ class MainViewModel(
         val session = authManager.sessionKey
         val selected = this
         val selectedEngine = syncEngine
-        return withContext(transactionDatabase.asContextElement(selected) + transactionEngine.asContextElement(selectedEngine)) {
+        val outermost = transactionDatabase.get() == null
+        val started = System.nanoTime()
+        var hasWork = false
+        val result = withContext(transactionDatabase.asContextElement(selected) + transactionEngine.asContextElement(selectedEngine)) {
             selected.roomTransaction {
-                require(selected === activeDatabase && authManager.sessionKey == session) { "账户或中枢已变化" }
+                require(selected === activeDatabase && authManager.sessionKey == session && (!isolateAccounts || boundSession == session)) { "账户或中枢已变化" }
                 val result = block()
-                require(selected === activeDatabase && authManager.sessionKey == session) { "账户或中枢已变化" }
+                require(selected === activeDatabase && authManager.sessionKey == session && (!isolateAccounts || boundSession == session)) { "账户或中枢已变化" }
+                if (outermost && isolateAccounts) {
+                    hasWork = authManager.ownerId?.let { selected.outboxDao().countPending(it) > 0 } == true
+                }
                 result
             }
         }
+        // The foreground engine observes Room immediately. Only a committed
+        // write may arm the delayed work that survives process death.
+        if (outermost) {
+            android.util.Log.d("TaskDockSync", "stage=localCommit durationMs=${(System.nanoTime() - started) / 1_000_000}")
+            if (hasWork) WidgetSyncWorker.scheduleBackup(authManager.appContext, session)
+        }
+        return result
     }
 
     private fun Throwable.userMessage(prefix: String): String {

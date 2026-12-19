@@ -324,14 +324,16 @@ data class PushMutationResult(
 
 @Serializable
 data class PushResult(
-    val results: List<PushMutationResult>
+    val results: List<PushMutationResult>,
+    val protocolVersion: Int? = null
 )
 
 @Serializable
 data class PullResult(
     @SerialName("nextCursor") val cursor: String,
     val changes: List<ChangeItem>,
-    val hasMore: Boolean
+    val hasMore: Boolean,
+    val protocolVersion: Int? = null
 )
 
 @Serializable
@@ -368,11 +370,21 @@ data class V2SnapshotResult(
     val workflowTaskMemberships: List<WorkflowTaskMembershipDto> = emptyList(),
     val archiveOperations: List<ArchiveOperationDto> = emptyList(),
     val settings: V2SettingsDto? = null,
-    val cursor: String = "0"
+    val cursor: String = "0",
+    val protocolVersion: Int? = null,
 )
 
 @Serializable
-data class SyncCapabilities(val protocolVersion: Int, val pagedSnapshot: Boolean = false)
+data class SyncCapabilities(
+    val protocolVersion: Int,
+    val pagedSnapshot: Boolean = false,
+    val serverVersion: String? = null,
+    val minClientVersion: String? = null,
+    val supportedSyncProtocols: List<Int>? = null,
+    val hubId: String? = null,
+    val preview: Boolean = true,
+    val directoryPaging: Boolean = true,
+)
 @Serializable
 data class BootstrapManifest(val snapshotId: String, val cursor: String, val expiresAt: String,
     val pageCount: Int, val protocolVersion: Int)

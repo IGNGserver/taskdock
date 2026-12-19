@@ -190,7 +190,7 @@ fun TaskDockApp(
     val showNavigationRail = loggedIn && currentRoute != Screen.Login.route && adaptive.useNavigationRail
 
     CompositionLocalProvider(LocalSyncStatus provides {
-        if (loggedIn) SyncStatusBanner(viewModel, pageKey)
+        if (loggedIn) SyncStatusBanner(viewModel, pageKey) { navigateShortcut(Screen.More.route) }
     }) {
     Box(
         modifier = Modifier

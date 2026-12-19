@@ -133,7 +133,7 @@ private fun TodayWidgetContent(
         } else {
             Spacer(GlanceModifier.height(if (expanded) 16.dp else 8.dp))
             Text(
-                text = "今天的安排已完成",
+                text = "本机已载入的安排均已完成",
                 modifier = GlanceModifier.fillMaxWidth(),
                 style = TextStyle(
                     color = GlanceTheme.colors.primary,
@@ -191,7 +191,7 @@ private fun TodayHeader(
             horizontalAlignment = Alignment.Start,
         ) {
             Text(
-                text = if (state.remaining > 0) "还有 ${state.remaining} 件待办" else "今天已完成",
+                text = if (state.total > 0) "本机待办 ${state.remaining} 件" else "今日安排",
                 style = TextStyle(
                     color = GlanceTheme.colors.onSurface,
                     fontSize = if (expanded) 16.sp else 13.sp,
@@ -278,7 +278,7 @@ private fun TodayFooter(context: Context, state: TodayWidgetState, expanded: Boo
             }
         } else {
             Text(
-                text = if (state.remaining > 0) "还有 ${state.remaining} 件" else "今天已完成",
+                text = if (state.pendingSync) "有待同步修改" else "本机待办 ${state.remaining} 件",
                 style = TextStyle(
                     color = GlanceTheme.colors.onSurfaceVariant,
                     fontSize = 10.5.sp,
@@ -333,7 +333,7 @@ private fun EmptyToday(context: Context, localDate: String, expanded: Boolean) {
             horizontalAlignment = Alignment.Start,
         ) {
             Text(
-                text = "今天还没有安排",
+                text = "本机暂无今日安排",
                 style = TextStyle(
                     color = GlanceTheme.colors.onSurface,
                     fontSize = if (expanded) 15.sp else 13.sp,
@@ -342,7 +342,7 @@ private fun EmptyToday(context: Context, localDate: String, expanded: Boolean) {
                 maxLines = 1,
             )
             Text(
-                text = "从一件小事开始。",
+                text = "打开应用核对中枢。",
                 style = TextStyle(
                     color = GlanceTheme.colors.onSurfaceVariant,
                     fontSize = 10.5.sp,
@@ -434,7 +434,11 @@ private fun WidgetTaskRow(context: Context, task: WidgetTask, expanded: Boolean)
                 .size(if (expanded) 30.dp else 24.dp)
                 .clickable(
                     actionRunCallback<WidgetToggleTaskAction>(
-                        actionParametersOf(WidgetActionKeys.TASK_ID to task.id)
+                        actionParametersOf(
+                            WidgetActionKeys.TASK_ID to task.id,
+                            WidgetActionKeys.SCOPE to task.scope,
+                            WidgetActionKeys.VERSION to task.version,
+                        )
                     )
                 ),
             contentAlignment = Alignment.Center,

@@ -55,7 +55,11 @@ internal fun CompletableTaskRow(
                 .size(if (expanded) 30.dp else 24.dp)
                 .clickable(
                     actionRunCallback<WidgetToggleTaskAction>(
-                        actionParametersOf(WidgetActionKeys.TASK_ID to task.id)
+                        actionParametersOf(
+                            WidgetActionKeys.TASK_ID to task.id,
+                            WidgetActionKeys.SCOPE to task.scope,
+                            WidgetActionKeys.VERSION to task.version,
+                        )
                     )
                 ),
             contentAlignment = Alignment.Center,

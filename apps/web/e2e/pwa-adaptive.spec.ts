@@ -35,6 +35,7 @@ async function loginFixture(page: Page) {
     if (path.endsWith('/bootstrap/status')) body = { initialized: true };
     else if (path.endsWith('/auth/refresh')) body = { accessToken: 'pwa-test-token' };
     else if (path.endsWith('/me')) body = { user, settings, capabilities };
+    else if (path.endsWith('/sync/capabilities')) body = { protocolVersion: 2 };
     else if (/\/sync\/(preview|bootstrap)/.test(path) || path.endsWith('/today'))
       return route.fulfill({
         status: 404,

@@ -388,6 +388,13 @@ export const clientMutations = pgTable(
   (table) => [primaryKey({ columns: [table.ownerId, table.clientId, table.mutationId] })],
 );
 
+export const v2SyncHistory = pgTable('v2_sync_history', {
+  ownerId: uuid('owner_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  floorSeq: bigint('floor_seq', { mode: 'bigint' }).notNull(),
+});
+
 export const syncChanges = pgTable(
   'sync_changes',
   {

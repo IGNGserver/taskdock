@@ -52,6 +52,7 @@ fun TaskDetailScreen(
     onBack: () -> Unit,
     isEmbedded: Boolean = false,
 ) {
+    val editorSession = remember(taskId) { viewModel.authManager.sessionKey }
     val cachedTask = remember(taskId) { viewModel.cachedTask(taskId) }
     val cachedNote = remember(taskId) { viewModel.cachedNote(taskId) }
     val detail by remember(taskId) {
@@ -61,6 +62,15 @@ fun TaskDetailScreen(
     }.collectAsStateWithLifecycle(initialValue = cachedTask?.let { it to cachedNote })
 
     val task = detail?.first
+    val enteredAt = remember(taskId) { System.nanoTime() }
+    var recorded by remember(taskId) { mutableStateOf(false) }
+    LaunchedEffect(taskId, task != null) {
+        if (task != null && !recorded) {
+            withFrameNanos { }
+            recorded = true
+            android.util.Log.d("TaskDockSync", "frame=detail elapsedMs=${(System.nanoTime() - enteredAt) / 1_000_000} embedded=$isEmbedded")
+        }
+    }
     val note = detail?.second
     val steps by remember(taskId) { viewModel.observeTaskSteps(taskId) }
         .collectAsStateWithLifecycle(initialValue = viewModel.cachedTaskSteps(taskId).orEmpty())
@@ -71,7 +81,12 @@ fun TaskDetailScreen(
     val ready by viewModel.dataReady.collectAsStateWithLifecycle()
     val pageLoads by viewModel.pageLoads.collectAsStateWithLifecycle()
     val pageLoad = pageLoads["task:$taskId"]
-    LaunchedEffect(taskId) { viewModel.loadTaskDetails(taskId) }
+    val globalVerified = rememberGlobalVerification(viewModel)
+    val detailReady = globalVerified || (pageLoad != null && pageLoad.loadedAt > 0 && pageLoad.error == null)
+    DisposableEffect(taskId, isEmbedded) {
+        if (isEmbedded) viewModel.setEmbeddedTask(taskId) else viewModel.loadTaskDetails(taskId)
+        onDispose { if (isEmbedded) viewModel.setEmbeddedTask(null) }
+    }
 
     var title by rememberSaveable(taskId) { mutableStateOf("") }
     var markdownContent by rememberSaveable(taskId) { mutableStateOf("") }
@@ -140,19 +155,29 @@ fun TaskDetailScreen(
     fun save() {
         val current = task ?: return
         if (isSaving || title.isBlank()) return
+        val savedTitle = title.trim().takeIf { originalTitle != null && title != originalTitle }
+        val savedNote = markdownContent.takeIf { noteEdited && it != (originalNote ?: "") }
+        val expectedNote = note
+        if ((savedTitle != null && current.title != originalTitle) ||
+            (savedNote != null && (expectedNote == null || expectedNote.contentMarkdown != originalNote))) {
+            scope.launch { snackbarHostState.showSnackbar("内容已变化，先核对中枢版本再保存") }
+            return
+        }
         isSaving = true
-        val savedTitle = title.trim()
-        val savedNote = markdownContent
         scope.launch {
             try {
-                viewModel.saveTaskDetails(current, savedTitle, savedNote)
+                viewModel.saveTaskDetails(current, savedTitle, savedNote, expectedNote, editorSession)
                     .onSuccess {
-                        title = savedTitle
-                        originalTitle = savedTitle
-                        originalNote = savedNote
-                        noteEdited = false
-                        titleConflict = false
-                        noteConflict = false
+                        if (savedTitle != null) {
+                            title = savedTitle
+                            originalTitle = savedTitle
+                            titleConflict = false
+                        }
+                        if (savedNote != null) {
+                            originalNote = savedNote
+                            noteEdited = false
+                            noteConflict = false
+                        }
                         isSaving = false
                         snackbarHostState.showSnackbar("已保存到本地工作区")
                     }
@@ -218,11 +243,17 @@ fun TaskDetailScreen(
 
             if (titleConflict || noteConflict) {
                 Surface(color = MaterialTheme.colorScheme.errorContainer) {
-                    Text(
-                        "中枢内容已变化，已保留你的未保存编辑。请核对后再保存。",
-                        Modifier.fillMaxWidth().padding(16.dp),
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
+                    Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).padding(12.dp)) {
+                        Text("中枢内容已变化，已保留你的未保存编辑。请核对后再保存。")
+                        if (titleConflict) Text("中枢标题　${task?.title.orEmpty()}")
+                        if (noteConflict) Text("中枢备注　${note?.contentMarkdown.orEmpty()}")
+                        TextButton(onClick = {
+                            if (titleConflict) originalTitle = task?.title
+                            if (noteConflict) originalNote = note?.contentMarkdown
+                        }, enabled = !isSaving && (!noteConflict || note != null)) {
+                            Text("已核对，保留我的编辑并继续修改")
+                        }
+                    }
                 }
             }
             PrimaryScrollableTabRow(
@@ -230,7 +261,8 @@ fun TaskDetailScreen(
                 edgePadding = 16.dp,
                 containerColor = if (isEmbedded) MaterialTheme.colorScheme.surfaceContainerLowest else MaterialTheme.colorScheme.surface,
             ) {
-                listOf("内容与备注", "子步骤 (${steps.size})", "日程位置 (${placements.size})").forEachIndexed { index, label ->
+                listOf("内容与备注", if (detailReady || steps.isNotEmpty()) "子步骤 (${steps.size})" else "子步骤",
+                    if (globalVerified || placements.isNotEmpty()) "日程位置 (${placements.size})" else "日程位置").forEachIndexed { index, label ->
                     Tab(
                         selected = tab == index,
                         onClick = { tab = index },
@@ -248,8 +280,12 @@ fun TaskDetailScreen(
         if (current == null) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 when {
-                    pageLoad?.error != null -> Text("详情加载失败，请使用顶部重试。", Modifier.padding(16.dp))
+                    pageLoad?.error != null -> Column {
+                        Text(pageLoad.error.orEmpty(), Modifier.padding(16.dp))
+                        TextButton(onClick = { if (isEmbedded) viewModel.setEmbeddedTask(taskId) else viewModel.retryCurrentPage() }) { Text("重新加载详情") }
+                    }
                     pageLoad?.loading == true || !ready || detail == null -> CircularProgressIndicator()
+                    !globalVerified -> Text("本机尚无此任务，等待中枢核验")
                     else -> Text("找不到任务，可能已被删除")
                 }
             }
@@ -849,7 +885,7 @@ private fun TaskStepsSection(
 
             if (steps.isEmpty()) {
                 Text(
-                    text = "暂无步骤，点击上方“添加步骤”拆分任务",
+                    text = "本机暂无步骤，可点击上方“添加步骤”拆分任务",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 12.dp),

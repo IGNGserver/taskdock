@@ -1,29 +1,59 @@
 # 同步协议
 
-协议版本：`2`。v1 仍只作为兼容读取/转换边界存在；客户端按 `hub origin + owner id` 建立 Dexie 数据库，v2 stores 为 folders、tasks、notes、taskSteps、timePoints、placements、workflows、workflowStages、workflowTaskMemberships、settings、outbox、conflicts、deferredChanges、syncMeta。Android Room 对应版本 4 schema 与显式 `MIGRATION_3_4`。
+TaskDock 使用 v2 数据同步。v1 仍承载登录、刷新会话和兼容读取。v1 文件、游标和回执不能充当 v2 的恢复点。Web/PWA 使用 Dexie，Android 使用 Room，当前数据库版本和逐级迁移见 `apps/mobile/android/app/src/main/java/com/devtodo/app/data/local/AppDatabase.kt`。本地缓存、待上传队列、冲突和同步进度要随中枢和账户隔离。
 
-v2 使用独立 cursor key/协议状态，不能复用 v1 cursor。服务端 `/api/v2/sync/push` 只接受 `protocolVersion: 2`，v1 push 不会创建 v2 receipt；`/api/v2/status` 明确公布 `schemaVersion`、`supportedApiVersions`、`supportedSyncProtocols` 和 `minClientVersion`。
+## 中枢识别与版本
+
+- `GET /version` 与 `GET /api/v1/bootstrap/status` 公布运行版本、受支持的协议和最低客户端版本，响应禁止缓存。运行版本取自配置 `APP_VERSION`，可与应用商店版本不同。初始化状态只说明中枢是否已经创建账户。
+- 登录后读 `GET /api/v2/sync/capabilities`。其中 `hubId` 与登录、续期返回的中枢身份一致。核对中枢、账户、`supportedSyncProtocols`、`protocolVersion`、`minClientVersion`，再根据 `pagedSnapshot`、`pageSize`、`preview`、`directoryPaging` 选择可用能力。`GET /api/v2/status` 额外返回账户同步状态。登录前的公开元信息不含中枢身份。
+- 版本号不同且协议和客户端下限满足时可以继续同步。客户端低于下限时提示更新客户端。协议无交集时说明双方版本并暂停写入。旧中枢可能缺少某个可选路由，单次 404 无法区分代理配置错误和旧版中枢。不得据此降到 v1 写入，也不能将认证、权限或服务不可用报告为版本不兼容。
 
 ## 启动与写入
 
-UI 先读本地表，不等待网络；网络恢复时按客户端顺序 push outbox，再从确认的 cursor pull。实体写入和 outbox 入队应位于同一个 IndexedDB 事务；提交后 UI 标记“待同步”。网络错误使用带抖动指数退避，认证错误暂停并要求重新登录，验证错误留在可见失败队列。
+界面优先读已确认属于当前会话的本地数据。离线写入时，实体变更与待上传操作应提交到同一个本地事务。同步时先核对身份和协议，必要时恢复快照，然后拉取远端变化。保护待上传实体，暂存相关远端变化。按依赖顺序分批上传，再拉取变更确认服务端结果。页面加载、全局读取进度和待上传数分别展示。网络失败可退避重试，认证失效时暂停并要求恢复原会话，业务拒绝保留在可见队列中。
 
-## Push
+## 上传和冲突
 
-`POST /api/v2/sync/push` 包含 `protocolVersion: 2`、稳定 `clientId` 和最多 500 个 mutation。每条 mutation 有 `mutationId`、`command`、`entityId`、`baseVersion`、`occurredAt`、`payload`。命令覆盖 folder/tree、task/note、taskStep、workflow/stage/membership、timePoint/placement、settings。服务器逐条返回 `applied`、`conflict` 或 `rejected`；同一 mutation 重试只读取 receipt。无法安全转换的 v1 outbox 不删除，进入 `CLIENT_UPGRADE_REQUIRED` 可见保留队列。
+`POST /api/v2/sync/push` 只接受 `protocolVersion: 2`、稳定的 `clientId` 和最多 500 条 mutation。每条包含 `mutationId`、`command`、`entityId`、`baseVersion`、`occurredAt`、`payload`。服务端逐条返回 `applied`、`conflict` 或 `rejected`。网络中断导致结果未知时重试相同内容和原 ID，回执有效期内服务端可返回已有结果。不得用同一 ID 发送不同内容。无法安全转换的旧待办应保留并提示升级。
 
-## Pull/snapshot
+发生版本冲突时保留本地意图和中枢版本，供用户查看、选择或合并。发现远端任务已删除时，不能靠普通更新将其恢复。已存在的活动安排按幂等结果处理。
 
-cursor 是不透明十进制字符串。Pull 返回完整实体快照或 tombstone，客户端在事务成功后才推进 cursor。过期 cursor 返回 `SYNC_CURSOR_EXPIRED`；客户端保留 outbox/conflicts，下载一致 snapshot，再按原顺序重放未确认 mutation。
+## 页面与全局进度
 
-普通 REST 列表使用独立的不透明 keyset 游标（默认 100、最大 500），由 Web repository 聚合；同步 cursor 只用于 change feed，二者不能互换。V1 snapshot 是一次性、带一致性游标的完整 Owner 快照，不拆成普通列表页，以保证替换本地数据与游标推进的原子边界。完整快照的容量上限和后续分页升级条件见 [ADR 0001](adr/0001-store-persistence.md)。
+| 数据来源                    | 能确认的范围                                                             | 使用限制                                                                                                                     |
+| --------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v2/sync/preview`  | `coverage` 指定目录、日期及各自前 100 条窗口，附 `checkedAt` 和 `cursor` | `complete=false`。检查 `foldersHasMore`、`tasksHasMore`、`placementsHasMore`。任务中可包含其他目录的今日安排，不含备注正文。 |
+| `GET /api/v2/tree/children` | 当前目录的一页，指定 `limit` 时为 1–200 条                               | `nextCursor` 为空表示本次遍历结束。分页游标绑定账户、父目录和修订号。过期时只从目录首页重读。                                |
+| `GET /api/v2/today`         | 指定本地日期的完整安排和轻量任务                                         | 无日期时返回 `point=null, items=[]`，不创建日期。                                                                            |
+| `GET /api/v2/sync/pull`     | 全局游标之后按顺序返回的完整实体或删除标记                               | 每批实体和 `nextCursor` 在同一事务提交，`hasMore=false` 才表示本轮读取已追平。                                               |
 
-## v2 快照与实体范围
+前三种读取均不能推进全局游标或从缺失项推断删除。普通 REST 列表也有独立的不透明分页游标。全局同步游标是十进制字符串，不得由客户端自行生成或转成会损失精度的浮点数。变更序号可跨账户或协议跳号。
 
-`GET /api/v2/sync/snapshot` 返回 Folder、Task、Note、TaskStep、TimePoint、Placement、Workflow、Stage、Membership、Settings 的一次一致性快照和对应游标。客户端在一个 IndexedDB/Room 事务中替换 v2 实体，先保留 outbox/conflict/deferred change，再重放 pending after-image；删除 change 保留 tombstone，不物理清除以免破坏恢复和冲突审计。v1 snapshot 不得冒充 v2 snapshot。
+## 历史保留与恢复
 
-## 冲突
+`GET /api/v2/sync/status` 返回 `oldestCursor` 和 `cursor`，分别为最早可安全继续的游标和当前末端。SQL 中枢清理旧变更时，在同一事务按账户持久化已移除的最大 v2 序号。即使所有日志已被清空，末端也不会因清理而归零。新账户可从 0 开始，已发生清理的账户不能用 0 绕过历史检查。
 
-版本不匹配时保留本地意图和服务端快照，不静默覆盖。Note UI 应提供采用本地、采用服务器、合并后保存；Task/Project/TimePoint 展示冲突字段。活动 Placement 重复视为幂等成功；已删除实体上的更新需由用户选择恢复应用或丢弃。
+下列情况均可能收到 HTTP 410 和 `SYNC_CURSOR_EXPIRED`，处理方式取决于请求和错误详情。
 
-WebSocket `/api/v2/ws` 必须先收到 access-token auth 消息；认证成功只发送 `{ "type": "ready", "protocolVersion": 2 }` 和 `{ "type": "sync.required", "cursor": "..." }`，不传业务正文。断线时由轮询、focus、online 和 Android 回前台兜底。
+| 请求和详情                                           | 恢复动作                                                                     |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------- |
+| pull，`details.scope=sync`、`reason=history_expired` | 保留离线待办、冲突与本地缓存，重新获取一致快照，继续增量核对。               |
+| pull，`details.scope=sync`、`reason=cursor_ahead`    | 暂停同步。核对中枢地址、身份与备份恢复记录，避免用回退后的数据直接覆盖本地。 |
+| 目录，`details.scope=directory`                      | 仅使这条分页链失效。                                                         |
+| 快照页已过期、无权读取或早于历史下界                 | 作废旧分页断点并重新申请清单。                                               |
+
+`POST /api/v2/sync/bootstrap` 生成绑定 `snapshotId`、`cursor`、`expiresAt`、`pageCount`、`protocolVersion` 的清单。按页读取 `GET /api/v2/sync/bootstrap/{id}?page=0` 等响应，核对清单和下一页号后，在本地事务中保存已接收数据与断点。所有页完成后才能核对缺失实体并提交快照游标，再拉取构建快照期间的新增变更。
+
+`GET /api/v2/sync/snapshot` 提供整包 v2 快照，覆盖目录、任务、笔记、步骤、时间点、安排、工作流、阶段、成员关系与设置。仅在完整校验通过后事务替换本地同步数据并清理旧分页断点，同时保留未确认变更及受保护实体。原有整包方式的容量说明见 [ADR 0001](adr/0001-store-persistence.md)。
+
+## 从 0015 升级中枢
+
+PostgreSQL 与 MySQL 均需执行 `0016_v2_sync_history.sql`。先备份并停止旧副本的写入和历史清理。旧日志可能已全部过期，不能可靠推断之前的清理位置。迁移为存量账户追加一条内容不变的设置变更，用该边界初始化 `v2_sync_history`，不改写原任务、笔记或设置。旧游标和分页断点会触发一次快照重建。请为首次重连预留流量和空间。
+
+避免混跑仍按旧规则清理日志的副本。旧版若再次清理历史，记录的下界可能失真。回滚需保留备份和客户端待上传队列，重新升级前应核对历史连续性，不能仅删除下界表或清除客户端数据。
+
+## 实时通知与诊断
+
+WebSocket `/api/v2/ws` 先发送认证消息。中枢只推送 `ready` 与 `sync.required`，不传业务正文。通知用于触发增量读取，不能证明已追平。断线时依靠轮询、网络恢复和回到前台重新核验。
+
+中枢为同步、目录、今日和任务详情请求返回 `X-Request-Id` 与 `Server-Timing`。其中 `sync` 统计到响应发送前的服务端总耗时，成功的对象响应还分为请求准备与认证 `prepare`、业务处理 `handler`、序列化 `serialize`。这些值不含客户端网络传输、解析与本地事务时间。排查时按请求 ID 关联各段，避免记录任务正文、账户和令牌。

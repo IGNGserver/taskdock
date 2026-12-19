@@ -1,5 +1,11 @@
 import type { DatabaseDialectName } from '@devtodo/database';
 
+// All three expressions bind ownerId to $1. A purged feed must not rewind a
+// snapshot revision or make a cached directory page look current again.
+export const V2_FLOOR = 'COALESCE((SELECT floor_seq FROM v2_sync_history WHERE owner_id = $1), 0)';
+export const V2_HEAD = `GREATEST(${V2_FLOOR}, COALESCE((SELECT MAX(seq) FROM sync_changes WHERE owner_id = $1 AND protocol_version = 2), 0))`;
+export const OWNER_REVISION = `GREATEST(${V2_FLOOR}, COALESCE((SELECT MAX(seq) FROM sync_changes WHERE owner_id = $1), 0))`;
+
 /**
  * Statements whose shape genuinely differs between engines.
  *
@@ -11,8 +17,6 @@ import type { DatabaseDialectName } from '@devtodo/database';
 export const SYNC_PULL_QUERY: Record<DatabaseDialectName, string> = {
   postgres: `WITH owner AS (
      SELECT 1 FROM users WHERE id = $1 AND disabled_at IS NULL
-   ), oldest AS (
-     SELECT seq FROM sync_changes WHERE protocol_version = 2 ORDER BY seq LIMIT 1
    ), page AS (
      SELECT seq, owner_id, entity_type, entity_id, entity_version, operation, snapshot, committed_at
      FROM sync_changes
@@ -20,7 +24,7 @@ export const SYNC_PULL_QUERY: Record<DatabaseDialectName, string> = {
      ORDER BY seq LIMIT $3
    )
    SELECT EXISTS(SELECT 1 FROM owner) AS owner_ok,
-          (SELECT seq FROM oldest) AS oldest,
+          ${V2_FLOOR}::text AS floor_seq, ${V2_HEAD}::text AS head_seq,
           COALESCE((
             SELECT jsonb_agg(jsonb_build_object(
               'seq', p.seq::text,
@@ -42,7 +46,7 @@ export const SYNC_PULL_QUERY: Record<DatabaseDialectName, string> = {
           ) AS has_more`,
   mysql: `SELECT
      EXISTS(SELECT 1 FROM users WHERE id = $1 AND disabled_at IS NULL) AS owner_ok,
-     (SELECT seq FROM sync_changes WHERE protocol_version = 2 ORDER BY seq LIMIT 1) AS oldest,
+     CAST(${V2_FLOOR} AS CHAR) AS floor_seq, CAST(${V2_HEAD} AS CHAR) AS head_seq,
      (SELECT JSON_ARRAYAGG(JSON_OBJECT(
         'seq', CAST(p.seq AS CHAR),
         'owner_id', p.owner_id,
@@ -310,8 +314,7 @@ export const OWNER_SNAPSHOT_QUERY: Record<DatabaseDialectName, string> = {
   postgres: `SELECT
      (SELECT u.next_task_number FROM users u
       WHERE u.id = $1 AND u.disabled_at IS NULL) AS next_task_number,
-     (SELECT COALESCE(MAX(sc.seq), 0)::text FROM sync_changes sc
-      WHERE sc.owner_id = $1) AS \`cursor\`,
+     ${OWNER_REVISION}::text AS \`cursor\`,
      COALESCE((SELECT jsonb_agg(to_jsonb(f) || jsonb_build_object('rank', f.rank::text) ORDER BY f.id)
                FROM folders f WHERE f.owner_id = $1), '[]'::jsonb) AS folders,
      COALESCE((SELECT jsonb_agg(to_jsonb(t) || jsonb_build_object('rank', t.rank::text) ORDER BY t.id)
@@ -334,8 +337,7 @@ export const OWNER_SNAPSHOT_QUERY: Record<DatabaseDialectName, string> = {
   mysql: `SELECT
      (SELECT u.next_task_number FROM users u
       WHERE u.id = $1 AND u.disabled_at IS NULL) AS next_task_number,
-     (SELECT CAST(COALESCE(MAX(sc.seq), 0) AS CHAR) FROM sync_changes sc
-      WHERE sc.owner_id = $1) AS \`cursor\`,
+     CAST(${OWNER_REVISION} AS CHAR) AS \`cursor\`,
      ${SNAPSHOT_COLLECTIONS.map(mysqlCollectionAggregate).join(',\n     ')},
      ${mysqlSettingsAggregate()}`,
 };

@@ -71,6 +71,7 @@ class SecureAuthManager(private val context: Context) {
     /** Token rotation does not change the identity of an in-flight sync. */
     val sessionKey: String get() = "$hubOrigin|$databaseNamespace|${plainPrefs.getLong("session_epoch", 0)}"
     fun advanceSession() { plainPrefs.edit(commit = true) { putLong("session_epoch", plainPrefs.getLong("session_epoch", 0) + 1) } }
+    val verifiedHubId: String? get() = plainPrefs.getString("hub_identity:$hubOrigin", null)
     val databaseNamespace: String get() {
         val identity = plainPrefs.getString("hub_identity:$hubOrigin", null)
         val storage = identity ?: "unverified:$hubOrigin"

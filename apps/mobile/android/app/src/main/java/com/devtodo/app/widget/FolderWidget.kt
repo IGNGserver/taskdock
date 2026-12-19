@@ -169,7 +169,7 @@ private fun FolderWidgetContent(
                     maxLines = 1,
                 )
                 Text(
-                    text = if (state.configured) "共 ${state.total} 项待办" else "尚未选择目录",
+                    text = if (state.configured) "本机 ${state.total} 项待办" else "尚未选择目录",
                     style = TextStyle(
                         color = GlanceTheme.colors.onSurfaceVariant,
                         fontSize = 10.5.sp,
@@ -224,7 +224,7 @@ private fun FolderWidgetContent(
                 horizontalAlignment = Alignment.Start,
             ) {
                 Text(
-                    text = "这个目录还没有待办",
+                    text = "本机暂无此目录待办",
                     modifier = GlanceModifier.defaultWeight(),
                     style = TextStyle(
                         color = GlanceTheme.colors.onSurface,

@@ -1,8 +1,15 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DevTodoDatabase } from '@devtodo/sync-client';
+import { DevTodoDatabase, V2SyncEngine } from '@devtodo/sync-client';
 import { uuidv7 } from '@devtodo/contracts';
-import { mutationV2, quickCaptureV2, requestV2 } from '../src/api.js';
+import {
+  createSyncEngine,
+  mutationV2,
+  quickCaptureV2,
+  requestV2,
+  setAccessToken,
+} from '../src/api.js';
+import { failureDescription, incompatibility, olderThan, pageState } from '../src/sync-status.js';
 import {
   activateLocalCache,
   cacheResponse,
@@ -18,6 +25,7 @@ beforeEach(() => {
   vi.stubGlobal('navigator', { onLine: true });
 });
 afterEach(async () => {
+  setAccessToken(null);
   deactivateLocalCache(db);
   await db.delete();
   vi.unstubAllGlobals();
@@ -25,6 +33,148 @@ afterEach(async () => {
 });
 
 describe('v2 local-first reads', () => {
+  it('distinguishes release skew, a real minimum, a missing protocol and a proxy error', () => {
+    expect(
+      incompatibility({ serverVersion: '2.5.0', protocolVersion: 2 }, '2.1.0'),
+    ).toBeUndefined();
+    expect(
+      incompatibility({ supportedSyncProtocols: [2, 3], minClientVersion: '2.0.0' }, '2.1.0'),
+    ).toBeUndefined();
+    expect(olderThan('2.1.0-rc.9', '2.1.0-rc.10')).toBe(true);
+    expect(incompatibility({ minClientVersion: '2.1.0' }, '2.1.0-rc.11')).toContain('更新');
+    expect(incompatibility({ minClientVersion: 'unknown' }, '2.1.0')).toContain('无法核实');
+    expect(
+      incompatibility({ protocolVersion: 3, supportedSyncProtocols: [2, 3] }, '2.1.0'),
+    ).toContain('协议');
+    expect(incompatibility({ supportedSyncProtocols: [3] }, '2.1.0')).toContain('协议');
+    expect(failureDescription({ status: 403 })).toContain('权限');
+    expect(failureDescription({ status: 502 })).toContain('网关');
+  });
+
+  it.each([2, 3, undefined])(
+    'requires a positive legacy status after a 404 (protocol %s)',
+    async (protocolVersion) => {
+      setAccessToken('fixture');
+      const engine = createSyncEngine(db);
+      await db.syncMeta.put({ key: 'v2:cursor', value: '3' });
+      const fetch = vi.fn(async (path: string) => {
+        if (path.includes('/sync/capabilities')) return Response.json({}, { status: 404 });
+        if (path.includes('/sync/status')) return Response.json({ protocolVersion });
+        if (path.includes('/sync/pull'))
+          return Response.json({ changes: [], nextCursor: '3', hasMore: false });
+        throw new Error('unexpected request');
+      });
+      vi.stubGlobal('fetch', fetch);
+      if (protocolVersion === 2) await engine.sync();
+      else await expect(engine.sync()).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledTimes(protocolVersion === 2 ? 3 : 2);
+    },
+  );
+
+  it('stops on HTML proxy errors and preserves edits on explicit protocol mismatch', async () => {
+    setAccessToken('fixture');
+    const engine = createSyncEngine(db);
+    const fetch = vi.fn(
+      async () =>
+        new Response('<html>proxy</html>', {
+          status: 404,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    await expect(engine.sync()).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(fetch).toHaveBeenCalledOnce();
+    fetch.mockImplementation(async () => Response.json({ protocolVersion: 3 }));
+    await expect(engine.sync()).rejects.toThrow('协议');
+    expect(await db.syncMeta.get('v2:cursor')).toBeUndefined();
+  });
+
+  it('protects cached data and the outbox when the same address points to a different hub', async () => {
+    setAccessToken('fixture');
+    const engine = createSyncEngine(db);
+    await db.syncMeta.put({ key: 'v2:hub', value: 'original' });
+    await db.syncMeta.put({ key: 'v2:cursor', value: '20' });
+    await engine.queue({
+      command: 'note.update',
+      entityId: uuidv7(),
+      payload: { contentMarkdown: 'keep' },
+      baseVersion: 1,
+      occurredAt: new Date().toISOString(),
+    });
+    const fetch = vi.fn(async () => Response.json({ hubId: 'other', protocolVersion: 2 }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(engine.sync()).rejects.toThrow('身份已变化');
+    await expect(mutationV2('POST', '/tasks', { title: 'test' })).rejects.toThrow('身份已变化');
+    expect(fetch).toHaveBeenCalledOnce();
+    expect((await db.syncMeta.get('v2:cursor'))?.value).toBe('20');
+    expect(await db.outbox.count()).toBe(1);
+  });
+
+  it('keeps the newer pull and membership when an older Today GET arrives late', async () => {
+    const id = uuidv7();
+    const path = '/today?localDate=2026-10-20';
+    const old = { id, parentFolderId: null, title: 'old', status: 'TODO', rank: '1', version: 1 };
+    const fresh = { ...old, version: 2, title: 'current' };
+    const point = { id: uuidv7(), localDate: '2026-10-20', type: 'DATE', version: 1 };
+    const placement = { id: uuidv7(), taskId: id, timePointId: point.id, rank: '1', version: 1 };
+    const value = { point, items: [{ ...placement, task: old }] };
+    await cacheResponse('/v2' + path, value);
+    await db.syncMeta.put({ key: 'v2:cursor', value: '41' });
+    let finish!: (reply: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    );
+    await requestV2(path);
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    const engine = new V2SyncEngine(db, uuidv7(), {
+      snapshot: vi.fn(),
+      push: vi.fn(),
+      pull: async () => ({
+        nextCursor: '42',
+        hasMore: false,
+        changes: [
+          {
+            seq: '42',
+            entityId: id,
+            entityVersion: 2,
+            entityType: 'task',
+            operation: 'upsert',
+            snapshot: fresh,
+          },
+        ],
+      }),
+    });
+    await engine.sync();
+    finish(Response.json(value));
+    await vi.waitFor(() => expect(pageState(path)?.refreshing).toBe(false));
+    expect(await readCachedV2(path)).toMatchObject({ items: [{ task: { title: 'current' } }] });
+    expect((await db.syncMeta.get('v2:cursor'))?.value).toBe('42');
+    await cacheResponse('/v2' + path, value);
+    expect((await db.tasks.get(id))?.version).toBe(2);
+  });
+
+  it('refuses incomplete Today responses and invalidates derived views for subtree deletion', async () => {
+    const path = '/today?localDate=2026-10-20';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ point: null, items: [], complete: false })),
+    );
+    await expect(requestV2(path)).rejects.toThrow('页面数据不完整');
+    expect(await readCachedV2(path)).toBeUndefined();
+    await db.syncMeta.put({ key: 'v2:cursor', value: '5' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ deleted: true })),
+    );
+    await mutationV2('DELETE', `/folders/${uuidv7()}/tree`, {});
+    expect(await db.syncMeta.get('v2:read-invalidated')).toBeDefined();
+  });
   it('reopens only exact covered directory pages during bootstrap and projects pending edits', async () => {
     const id = uuidv7();
     const speculative = uuidv7();

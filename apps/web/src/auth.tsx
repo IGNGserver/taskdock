@@ -18,6 +18,8 @@ import {
   getHubOrigin,
   getAccessToken,
   getLastRefreshFailure,
+  getRefreshError,
+  sessionHub,
   isNativeClient,
   isSessionRevocationError,
   readNativeRefreshToken,
@@ -33,6 +35,7 @@ import { isAuthLocallyLocked, lockAuthLocally, unlockAuthLocally } from './auth-
 import { deactivateLocalCache } from './local.js';
 import { installNativeLifecycle } from './native.js';
 import { verificationInterval } from './network-policy.js';
+import { failureDescription } from './sync-status.js';
 
 type AuthStatus = 'loading' | 'anonymous' | 'authenticated';
 export type ConnectionStatus = 'online' | 'offline' | 'syncing' | 'conflict' | 'error';
@@ -40,6 +43,7 @@ export type ConnectionStatus = 'online' | 'offline' | 'syncing' | 'conflict' | '
 interface AuthContextValue {
   status: AuthStatus;
   initialized: boolean;
+  authNotice: string;
   user: UserDto | null;
   settings: SettingsDto | null;
   db: DevTodoDatabase | null;
@@ -53,6 +57,29 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 const AUTH_NETWORK_TIMEOUT_MS = 5_000;
+
+async function storeSession(db: DevTodoDatabase, me: MeResponse) {
+  return db.transaction('rw', db.syncMeta, db.settings, async () => {
+    const pinned = (await db.syncMeta.get('v2:hub'))?.value;
+    const current = await db.settings.get(me.user.id);
+    if (pinned && sessionHub() && pinned !== sessionHub()) {
+      if (current) return current;
+      throw new Error('中枢身份已变化，请核对地址');
+    }
+    if (me.settings.ownerId !== me.user.id) throw new Error('账户设置与登录身份不匹配');
+    const settings =
+      current &&
+      (current.version > me.settings.version || ('pendingSync' in current && current.pendingSync))
+        ? current
+        : me.settings;
+    if (settings !== current) await db.settings.put(settings);
+    await db.syncMeta.bulkPut([
+      { key: 'user', value: JSON.stringify(me.user) },
+      { key: 'ownerId', value: me.user.id },
+    ]);
+    return settings;
+  });
+}
 
 async function withTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
@@ -73,6 +100,7 @@ async function withTimeout<T>(
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('loading');
   const [initialized, setInitialized] = useState(false);
+  const [authNotice, setAuthNotice] = useState('');
   const [user, setUser] = useState<UserDto | null>(null);
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [db, setDb] = useState<DevTodoDatabase | null>(null);
@@ -129,12 +157,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Revalidating the same restored account is not an account switch.
         // Keep its DB/engine generation so in-flight page reads stay valid.
         const generation = sessionGenerationRef.current;
-        await currentDb.settings.put(me.settings);
-        await currentDb.syncMeta.put({ key: 'user', value: JSON.stringify(me.user) });
+        const verifiedSettings = await storeSession(currentDb, me);
         if (sessionGenerationRef.current !== generation || operation !== authOperationRef.current)
           return;
         setUser(me.user);
-        setSettings(me.settings);
+        setSettings(verifiedSettings);
         if (sync && navigator.onLine) {
           socketConnectRef.current?.();
           void currentEngine.sync().catch(() => undefined);
@@ -144,12 +171,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       disposeLocalSession();
       const generation = sessionGenerationRef.current;
       const localDb = new DevTodoDatabase(getHubOrigin(), me.user.id);
+      let restoredSettings: SettingsDto;
       try {
-        await localDb.settings.put(me.settings);
-        await localDb.syncMeta.bulkPut([
-          { key: 'user', value: JSON.stringify(me.user) },
-          { key: 'ownerId', value: me.user.id },
-        ]);
+        restoredSettings = await storeSession(localDb, me);
         if (sessionGenerationRef.current !== generation || operation !== authOperationRef.current) {
           localDb.close();
           return;
@@ -171,9 +195,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (navigator.storage?.persist) void navigator.storage.persist();
       const localEngine = createSyncEngine(localDb);
+      let followUp: number | undefined;
+      let burst = 0;
       const unsubscribeState = localEngine.subscribe((next) => {
         if (sessionGenerationRef.current !== generation) return;
         setConnection(next === 'idle' ? 'online' : next);
+        if (next !== 'idle' && next !== 'conflict') return;
+        if (getAccessToken()) socketConnectRef.current?.();
+        // Yield between bounded uploads. A bad receipt or protected row cannot spin forever.
+        void localDb.outbox
+          .where('nextAttemptAt')
+          .belowOrEqual(Date.now())
+          .count()
+          .then((ready) => {
+            if (sessionGenerationRef.current !== generation || document.hidden || !navigator.onLine)
+              return;
+            if (!ready || burst >= 3) {
+              burst = 0;
+              return;
+            }
+            if (followUp !== undefined) return;
+            burst++;
+            followUp = window.setTimeout(() => {
+              followUp = undefined;
+              if (sessionGenerationRef.current === generation && !document.hidden)
+                void localEngine.sync().catch(() => undefined);
+            }, 300);
+          })
+          .catch(() => undefined);
       });
       const unsubscribeData = localEngine.subscribeData(() => {
         if (sessionGenerationRef.current === generation)
@@ -185,14 +234,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setDb(localDb);
       setEngine(localEngine);
       unsubscribeEngineRef.current = () => {
+        window.clearTimeout(followUp);
         unsubscribeState();
         unsubscribeData();
       };
       setUser(me.user);
-      setSettings(me.settings);
+      setSettings(restoredSettings);
+      setAuthNotice('');
       setStatus('authenticated');
       setInitialized(true);
-      setConnection(sync && navigator.onLine ? 'syncing' : 'offline');
+      setConnection(navigator.onLine ? 'syncing' : 'offline');
       socketRef.current?.close();
       socketRef.current = null;
       socketReconnectAttemptRef.current = 0;
@@ -213,7 +264,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }, delay);
         };
         const connectSocket = (): void => {
-          if (sessionGenerationRef.current !== generation || !navigator.onLine || socketRef.current)
+          if (
+            sessionGenerationRef.current !== generation ||
+            !navigator.onLine ||
+            socketRef.current ||
+            !getAccessToken()
+          )
             return;
           try {
             const socket = new WebSocket(websocketUrl());
@@ -295,6 +351,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const restoreAndVerifySession = useCallback(async () => {
     const operation = authOperationRef.current;
+    setAuthNotice('');
     if (isAuthLocallyLocked()) {
       try {
         setInitialized(
@@ -305,7 +362,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             )
           ).initialized,
         );
-      } catch {
+      } catch (cause) {
+        setAuthNotice(failureDescription(cause));
         setInitialized(false);
       }
       if (operation === authOperationRef.current) setStatus('anonymous');
@@ -318,6 +376,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       if (hasLocalSession) return;
       if (operation === authOperationRef.current) {
+        setAuthNotice('未找到可用的本机工作区，请联网后登录');
         setInitialized(false);
         setStatus('anonymous');
       }
@@ -341,7 +400,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } else if (hasLocalSession) {
         // An unreachable or unverified Hub must not cost the device its
         // credential; keep the workspace and let the next retry refresh.
-        setConnection('offline');
+        setAuthNotice(failureDescription(getRefreshError()));
+        setConnection(failure === 'network' ? 'offline' : 'error');
         return;
       }
       if (operation !== authOperationRef.current) return;
@@ -354,7 +414,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             )
           ).initialized,
         );
-      } catch {
+      } catch (cause) {
+        setAuthNotice(failureDescription(cause));
         setInitialized(false);
       }
       if (operation !== authOperationRef.current) return;
@@ -379,10 +440,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
       if (hasLocalSession && !revoked) {
-        setConnection('offline');
+        setAuthNotice(failureDescription(cause));
+        setConnection('error');
         return;
       }
       setAccessToken(null);
+      setAuthNotice(failureDescription(cause));
       setStatus('anonymous');
       setInitialized(false);
     }
@@ -410,10 +473,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setConnection('syncing');
       void currentEngine.sync().catch(() => undefined);
     };
-    const onOnline = () => syncCurrent();
+    const onOnline = () => {
+      if (!engineRef.current) void refresh();
+      else syncCurrent();
+    };
+    const onSessionChange = () => {
+      authOperationRef.current++;
+      lockAuthLocally();
+      disposeLocalSession();
+      setAccessToken(null);
+      setStatus('anonymous');
+      setAuthNotice('登录会话已变化，请使用原账户重新登录。本机待上传改动仍保留');
+      setUser(null);
+      setSettings(null);
+      setInitialized(true);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === 'devtodo.auth-locked' && event.newValue === '1') onSessionChange();
+    };
     const onOffline = () => setConnection('offline');
     const onFocus = () => {
-      if (!document.hidden) syncCurrent();
+      if (!document.hidden) {
+        syncCurrent();
+        window.dispatchEvent(new Event('devtodo:foreground'));
+      }
     };
     const removeNativeLifecycle = installNativeLifecycle({
       onForeground: () => syncCurrent(),
@@ -423,6 +506,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       },
     });
     window.addEventListener('online', onOnline);
+    window.addEventListener('devtodo:session-changed', onSessionChange);
+    window.addEventListener('storage', onStorage);
     window.addEventListener('devtodo:outbox-changed', onOnline);
     window.addEventListener('offline', onOffline);
     window.addEventListener('focus', onFocus);
@@ -435,6 +520,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }, 10_000);
     return () => {
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('devtodo:session-changed', onSessionChange);
+      window.removeEventListener('storage', onStorage);
       window.removeEventListener('devtodo:outbox-changed', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('focus', onFocus);
@@ -448,7 +535,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       socketConnectRef.current = null;
       socketRef.current?.close();
     };
-  }, [refresh]);
+  }, [refresh, disposeLocalSession]);
 
   const login = useCallback(
     async (username: string, password: string, deviceName?: string) => {
@@ -456,6 +543,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const nativeChallenge = isNativeClient() ? await requestNativeChallenge() : undefined;
       const result = await requestV1<{
         accessToken: string;
+        hubId?: string;
         refreshToken?: string;
         user: UserDto;
       }>('/auth/login', {
@@ -470,7 +558,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }),
       });
       unlockAuthLocally();
-      setAccessToken(result.accessToken);
+      setAccessToken(result.accessToken, result.hubId);
       if (isNativeClient() && !result.refreshToken)
         throw new Error('native refresh token was not returned');
       if (isNativeClient() && result.refreshToken) {
@@ -519,6 +607,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       db,
       engine,
       connection,
+      authNotice,
       login,
       logout,
       refresh,
@@ -532,6 +621,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       db,
       engine,
       connection,
+      authNotice,
       login,
       logout,
       refresh,

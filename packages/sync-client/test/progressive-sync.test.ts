@@ -265,4 +265,159 @@ describe('v2 progressive sync', () => {
     expect(batches[0]).toBeLessThan(256_000);
     expect(await db.outbox.count()).toBe(3);
   });
+
+  it('retains the original v2 capture fields, client id and intent across missing receipts', async () => {
+    const db = database();
+    const tx = transport();
+    const original = uuidv7();
+    const engine = new V2SyncEngine(db, uuidv7(), tx);
+    const payload = {
+      title: 'local',
+      parentFolderId: uuidv7(),
+      localDate: '2026-10-20',
+      datePointId: uuidv7(),
+      placementId: uuidv7(),
+      noteId: uuidv7(),
+    };
+    await db.syncMeta.put({ key: 'v2:cursor', value: '1' });
+    const mutationId = uuidv7();
+    await db.outbox.add({
+      clientId: original,
+      mutationId,
+      entityId: uuidv7(),
+      command: 'task.create',
+      payload,
+      baseVersion: null,
+      occurredAt: new Date().toISOString(),
+      attempts: 0,
+      nextAttemptAt: 0,
+    });
+    tx.push = vi.fn(async () => ({ results: [] }));
+    await expect(engine.sync()).rejects.toThrow('回执不完整');
+    expect(await db.outbox.count()).toBe(1);
+    expect(tx.push).toHaveBeenCalledWith(
+      expect.objectContaining({
+        clientId: original,
+        mutations: [expect.objectContaining({ payload, mutationId })],
+      }),
+    );
+    tx.push = transport().push;
+    await engine.sync();
+    expect(await db.outbox.count()).toBe(0);
+    expect(engine.getProgress().milliseconds).toMatchObject({
+      pull: expect.any(Number),
+      push: expect.any(Number),
+      apply: expect.any(Number),
+    });
+  });
+
+  it('does not resnapshot or upload after a rollback, or advance beyond an unknown change', async () => {
+    const db = database();
+    const tx = transport();
+    const engine = new V2SyncEngine(db, uuidv7(), tx);
+    await db.syncMeta.put({ key: 'v2:cursor', value: '42' });
+    await engine.queue({
+      entityId: uuidv7(),
+      command: 'note.update',
+      payload: { contentMarkdown: 'draft' },
+      baseVersion: 1,
+      occurredAt: new Date().toISOString(),
+    });
+    const rollback = {
+      code: 'SYNC_CURSOR_EXPIRED',
+      details: { scope: 'sync', reason: 'cursor_ahead' },
+    };
+    tx.pull = async () => {
+      throw rollback;
+    };
+    await expect(engine.sync()).rejects.toEqual(rollback);
+    tx.pull = async () => ({
+      changes: [{ ...change(task()), entityType: 'future' }],
+      nextCursor: '43',
+      hasMore: false,
+    });
+    await expect(engine.sync()).rejects.toThrow('无法识别');
+    expect(tx.push).not.toHaveBeenCalled();
+    expect(tx.beginBootstrap).not.toHaveBeenCalled();
+    expect(await db.outbox.count()).toBe(1);
+    expect((await db.syncMeta.get('v2:cursor'))?.value).toBe('42');
+  });
+
+  it('keeps a blocked edit exportable without resurrecting a remotely deleted task', async () => {
+    const db = database();
+    const tx = transport();
+    const engine = new V2SyncEngine(db, uuidv7(), tx);
+    const row = { ...task(), pendingSync: true, version: 2 };
+    await db.tasks.put(row);
+    await db.syncMeta.put({ key: 'v2:cursor', value: '40' });
+    await engine.queue({
+      command: 'task.update',
+      entityId: row.id,
+      baseVersion: 1,
+      occurredAt: row.createdAt,
+      payload: { title: row.title },
+      afterImage: { rows: [{ table: 'tasks', id: row.id, value: row }] },
+    });
+    tx.pull = async (cursor) => ({
+      changes:
+        cursor === '40'
+          ? [
+              {
+                ...change(row),
+                operation: 'delete',
+                snapshot: { ...row, deletedAt: row.updatedAt, pendingSync: false },
+              },
+            ]
+          : [],
+      nextCursor: '41',
+      hasMore: false,
+    });
+    tx.push = async (request) => ({
+      results: request.mutations.map(({ mutationId }) => ({ mutationId, status: 'rejected' })),
+    });
+    await engine.sync();
+    expect((await db.tasks.get(row.id))?.deletedAt).toBe(row.updatedAt);
+    expect(await db.outbox.toCollection().first()).toMatchObject({
+      nextAttemptAt: Number.MAX_SAFE_INTEGER,
+      payload: { title: row.title },
+    });
+  });
+
+  it('does not discard newer offline work created while a recovery snapshot was in flight', async () => {
+    const db = database();
+    const tx = transport();
+    const engine = new V2SyncEngine(db, uuidv7(), tx);
+    const enqueue = () =>
+      engine.queue({
+        command: 'task.create',
+        entityId: uuidv7(),
+        payload: { title: 'draft' },
+        baseVersion: null,
+        occurredAt: new Date().toISOString(),
+      });
+    const root = await enqueue();
+    tx.snapshot = async () => {
+      await enqueue();
+      return transport().snapshot();
+    };
+    await expect(engine.discardRejectedMutation(root)).rejects.toThrow('队列已变化');
+    expect(await db.outbox.count()).toBe(2);
+  });
+
+  it('does not prune a previous workspace on a resume with missing page records', async () => {
+    const db = database();
+    const tx = transport();
+    const before = task();
+    await db.tasks.put(before);
+    await db.syncMeta.put({
+      key: 'v2:bootstrap',
+      value: JSON.stringify({ manifest, page: manifest.pageCount }),
+    });
+    tx.beginBootstrap = vi.fn(async () => {
+      throw new TypeError('offline');
+    });
+    await expect(new V2SyncEngine(db, uuidv7(), tx).sync()).rejects.toThrow('offline');
+    expect(await db.tasks.get(before.id)).toEqual(before);
+    expect(await db.syncMeta.get('v2:cursor')).toBeUndefined();
+  });
 });

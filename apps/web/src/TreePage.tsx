@@ -44,6 +44,7 @@ import {
 import { recordLastFolderId } from './folder-preference.js';
 import { blockedDirectoryTargets } from './directory-paths.js';
 import { FolderPicker } from './components/folder-picker.js';
+import { PageFreshness } from './components/sync-notice.js';
 import { TaskHoverPreviewRow, type TaskHoverAnchorProps } from './components/task-hover-preview.js';
 
 /** Stable identity for a directory row, whichever kind it holds. */
@@ -323,13 +324,22 @@ export function TreePage() {
           signal: controller.signal,
         });
         const rows = [...children.items];
+        const seen = new Set(rows.map(treeItemId));
+        const visited = new Set<string>();
+        let cached = !!children.cached;
         let count = 1;
         while (count < targetPages && children.nextCursor) {
+          if (visited.has(children.nextCursor)) throw new Error('目录分页没有前进，请重新加载');
+          visited.add(children.nextCursor);
           children = await requestV2<DirectoryPage>(
             `/tree/children${query}&limit=100&cursor=${encodeURIComponent(children.nextCursor)}`,
             { signal: controller.signal },
           );
-          rows.push(...children.items);
+          cached ||= !!children.cached;
+          for (const item of children.items) {
+            if (!seen.has(treeItemId(item))) rows.push(item);
+            seen.add(treeItemId(item));
+          }
           count++;
         }
         // A status edit can move a pinned row beyond the loaded page boundary.
@@ -374,7 +384,7 @@ export function TreePage() {
         loadedFolder.current = folderId;
         setItems(rows);
         setNextCursor(children.nextCursor ?? null);
-        setCachedPage(children.cached === true);
+        setCachedPage(cached);
         pagesLoaded.current = count;
         // A fresh read clears overrides only when the server catch up to or exceeds local versions.
         setStatusOverrides((current) => {
@@ -456,6 +466,8 @@ export function TreePage() {
         { signal: readController.current?.signal },
       );
       if (sequence !== loadSequence.current) return;
+      if (page.nextCursor === nextCursor)
+        throw new ApiError('SYNC_CURSOR_EXPIRED', '目录分页没有前进，请重新加载', null, 410);
       setItems((current) => {
         const seen = new Set(current.map(treeItemId));
         return [...current, ...page.items.filter((item) => !seen.has(treeItemId(item)))];
@@ -1398,9 +1410,17 @@ export function TreePage() {
           {pathError}
         </Alert>
       )}
+      {!loading && loadedFolder.current === folderId && (
+        <PageFreshness
+          path={`/tree/children?parentFolderId=${folderId ?? 'root'}&limit=100`}
+          reload={load}
+        />
+      )}
       {loading ? (
         <LoadingState label="正在加载目录" />
-      ) : loadError && loadedFolder.current !== folderId ? null : visibleGroups.length ? (
+      ) : loadError &&
+        (loadedFolder.current !== folderId ||
+          !visibleGroups.length) ? null : visibleGroups.length ? (
         visibleGroups.map((group) =>
           group.key === 'DONE' ? (
             <Disclosure
@@ -1422,6 +1442,10 @@ export function TreePage() {
             </section>
           ),
         )
+      ) : nextCursor ? (
+        <p role="status">当前页没有可显示的项目，还有其他分页。</p>
+      ) : cachedPage ? (
+        <p role="status">已缓存的分页中没有可显示的项目，请联网核对。</p>
       ) : (
         <EmptyState
           compact

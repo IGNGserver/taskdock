@@ -18,8 +18,9 @@ import {
   validateLocalDate,
 } from '@devtodo/domain';
 import { ApiError } from './api.js';
+import type { Table } from 'dexie';
 import {
-  applyLocalStateImage,
+  replayV2Image,
   captureLocalStateImage,
   type DevTodoDatabase,
   type LocalFolder,
@@ -62,6 +63,47 @@ export function localCacheGeneration(): number {
   return cacheGeneration;
 }
 
+export function activeOwner() {
+  return activeContext?.db.name.split(':').at(-1);
+}
+
+export async function cacheCursor(): Promise<string | undefined> {
+  return (await activeContext?.db.syncMeta.get('v2:cursor'))?.value;
+}
+
+export async function isHistoryBlocked() {
+  return Boolean(await activeContext?.db.syncMeta.get('v2:history-blocked'));
+}
+
+export async function pageSavedAt(db: DevTodoDatabase, path: string) {
+  const key =
+    directoryPageKey(path) ??
+    `v2:today:${new URLSearchParams(path.split('?')[1]).get('localDate')}`;
+  const row = await db.syncMeta.get(key);
+  const stamp = row && JSON.parse(row.value)?.savedAt;
+  return typeof stamp === 'number' && stamp <= Date.now() ? stamp : undefined;
+}
+
+export class SupersededRead extends Error {}
+
+/** Compare versions inside the same transaction as both row and membership writes. */
+async function putCurrent<T>(table: Table<T, string>, value: T) {
+  if (!isRecord(value)) return;
+  const id = value['id'] ?? value['ownerId'];
+  if (typeof id !== 'string') return;
+  const current = await table.get(id);
+  if (
+    isRecord(current) &&
+    typeof current['version'] === 'number' &&
+    (typeof value['version'] !== 'number' ||
+      current['version'] > value['version'] ||
+      (current['version'] === value['version'] && current['deletedAt'] && !value['deletedAt']))
+  ) {
+    throw new SupersededRead('本地已有更新的数据');
+  }
+  await table.put(value);
+}
+
 const entityTables = (db: DevTodoDatabase) =>
   [
     db.projects,
@@ -91,14 +133,23 @@ export function deactivateLocalCache(db: DevTodoDatabase): void {
   }
 }
 
-export async function cacheResponse(path: string, value: unknown): Promise<void> {
+export async function cacheResponse(
+  path: string,
+  value: unknown,
+  read?: { cursor?: string },
+): Promise<void> {
   const context = activeContext;
   if (!context) return;
   try {
     await context.db.transaction('rw', entityTables(context.db), async () => {
+      if (
+        context !== activeContext ||
+        (read && (await context.db.syncMeta.get('v2:cursor'))?.value !== read.cursor)
+      )
+        throw new SupersededRead('本地数据已更新');
       await cacheResponseInTransaction(context.db, path, value);
       for (const item of await context.db.outbox.toArray())
-        if (item.afterImage) await applyLocalStateImage(context.db, item.afterImage);
+        if (item.afterImage) await replayV2Image(context.db, item.afterImage);
       const [pathname, query = ''] = path.split('?');
       const date = new URLSearchParams(query).get('localDate');
       const directoryKey = directoryPageKey(path.replace(/^\/v2/, ''));
@@ -141,6 +192,7 @@ export async function cacheResponse(path: string, value: unknown): Promise<void>
         await context.db.syncMeta.put({
           key,
           value: JSON.stringify({
+            savedAt: Date.now(),
             pointId: isRecord(value['point']) ? value['point']['id'] : null,
             placementIds: value['items'].map((item: { id: string }) => item.id),
           }),
@@ -152,7 +204,8 @@ export async function cacheResponse(path: string, value: unknown): Promise<void>
           );
       }
     });
-  } catch {
+  } catch (cause) {
+    if (read && cause instanceof SupersededRead) throw cause;
     // A failed local cache write must not make an otherwise successful API call fail.
   }
 }
@@ -166,8 +219,8 @@ export async function cacheMutationSideEffects(path: string, method: string): Pr
       if (method === 'DELETE') {
         if (pathname?.startsWith('/v2/')) {
           const match =
-            /^\/v2\/(tasks|folders|time-points|placements|workflows|workflow-stages|workflow-task-memberships|task-steps)\/([^/]+)$/.exec(
-              pathname,
+            /^\/v2\/(tasks|folders|time-points|placements|workflows|workflow-stages|workflow-memberships|task-steps)\/([^/]+)$/.exec(
+              pathname.replace(/^(\/v2\/folders\/[^/]+)\/tree$/, '$1'),
             );
           const tables = {
             tasks: context.db.tasks,
@@ -176,7 +229,7 @@ export async function cacheMutationSideEffects(path: string, method: string): Pr
             placements: context.db.placements,
             workflows: context.db.workflows,
             'workflow-stages': context.db.workflowStages,
-            'workflow-task-memberships': context.db.workflowTaskMemberships,
+            'workflow-memberships': context.db.workflowTaskMemberships,
             'task-steps': context.db.taskSteps,
           };
           if (match) {
@@ -303,13 +356,9 @@ export async function readCachedV2(path: string): Promise<unknown | undefined> {
       // A successful local date/placement creation extends the covered page.
       // An unrelated preview/snapshot row does not establish page membership.
       const pendingPoint = await context.db.timePoints
-        .filter(
-          (row) =>
-            row.type === 'DATE' &&
-            row.localDate === date &&
-            row.pendingSync === true &&
-            !row.deletedAt,
-        )
+        .where('[type+localDate]')
+        .equals(['DATE', date!])
+        .filter((row) => row.pendingSync === true && !row.deletedAt)
         .first();
       const pointId = pendingPoint?.id ?? coverage.pointId;
       if (!pointId) return { point: null, items: [] };
@@ -317,8 +366,8 @@ export async function readCachedV2(path: string): Promise<unknown | undefined> {
       if (!point || point.deletedAt) return undefined;
       const covered = new Set(coverage.placementIds);
       const placements = await context.db.placements.where('timePointId').equals(pointId).toArray();
-      if (coverage.placementIds.some((id) => !placements.some((row) => row.id === id)))
-        return undefined;
+      const present = new Set(placements.map((row) => row.id));
+      if (coverage.placementIds.some((id) => !present.has(id))) return undefined;
       const items = [];
       for (const placement of sortByRank(
         placements.filter(
@@ -1291,7 +1340,7 @@ async function applyOfflineV2Write(
         title,
         noteId: note.id,
         localDate,
-        datePointId: point?.id,
+        datePointId: body['datePointId'] ?? point?.id,
         placementId: placement?.id,
         __localNoteId: note.id,
         __localTimePointId: point?.id,
@@ -2259,6 +2308,7 @@ async function enqueue(
     await context.db.outbox.add(item);
     return result;
   });
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('devtodo:outbox-changed'));
   return { value };
 }
 
@@ -2392,7 +2442,7 @@ async function cacheV2ResponseInTransaction(
 ): Promise<void> {
   if (!isRecord(value)) return;
   if (pathname === '/v2/settings') {
-    await db.settings.put(value as unknown as SettingsDto);
+    await putCurrent(db.settings, value as unknown as SettingsDto);
     return;
   }
   if (pathname === '/v2/sync/snapshot') {
@@ -2404,75 +2454,83 @@ async function cacheV2ResponseInTransaction(
     for (const item of items) {
       if (!isRecord(item)) continue;
       if (item['kind'] === 'FOLDER' && isRecord(item['folder']))
-        await db.folders.put(item['folder'] as unknown as LocalFolder);
+        await putCurrent(db.folders, item['folder'] as unknown as LocalFolder);
       else if (item['kind'] === 'TASK' && isRecord(item['task']))
-        await db.tasks.put(item['task'] as unknown as LocalTreeTask);
+        await putCurrent(db.tasks, item['task'] as unknown as LocalTreeTask);
       else if (typeof item['taskId'] === 'string' && typeof item['timePointId'] === 'string') {
-        await db.placements.put(stripTask(item) as unknown as LocalPlacement);
-        if (isRecord(item['task'])) await db.tasks.put(item['task'] as unknown as LocalTreeTask);
+        await putCurrent(db.placements, stripTask(item) as unknown as LocalPlacement);
+        if (isRecord(item['task']))
+          await putCurrent(db.tasks, item['task'] as unknown as LocalTreeTask);
       } else if (typeof item['id'] === 'string' && typeof item['type'] === 'string')
-        await db.timePoints.put(item as unknown as LocalTimePoint);
+        await putCurrent(db.timePoints, item as unknown as LocalTimePoint);
       else if (
         pathname === '/v2/folders' &&
         typeof item['parentFolderId'] !== 'undefined' &&
         typeof item['title'] === 'string' &&
         typeof item['rank'] === 'string'
       )
-        await db.folders.put(item as unknown as LocalFolder);
+        await putCurrent(db.folders, item as unknown as LocalFolder);
       else if (
         typeof item['parentFolderId'] !== 'undefined' &&
         typeof item['status'] === 'string' &&
         typeof item['title'] === 'string'
       )
-        await db.tasks.put(item as unknown as LocalTreeTask);
+        await putCurrent(db.tasks, item as unknown as LocalTreeTask);
       else if (
         typeof item['parentFolderId'] !== 'undefined' &&
         typeof item['title'] === 'string' &&
         typeof item['rank'] === 'string'
       )
-        await db.folders.put(item as unknown as LocalFolder);
+        await putCurrent(db.folders, item as unknown as LocalFolder);
       else if (typeof item['workflowId'] === 'string' && typeof item['taskId'] === 'string')
-        await db.workflowTaskMemberships.put(item as unknown as LocalWorkflowTaskMembership);
+        await putCurrent(
+          db.workflowTaskMemberships,
+          item as unknown as LocalWorkflowTaskMembership,
+        );
       else if (typeof item['workflowId'] === 'string' && typeof item['name'] === 'string')
-        await db.workflowStages.put(item as unknown as LocalWorkflowStage);
+        await putCurrent(db.workflowStages, item as unknown as LocalWorkflowStage);
       else if (typeof item['name'] === 'string' && typeof item['rank'] === 'string')
-        await db.workflows.put(item as unknown as LocalWorkflow);
+        await putCurrent(db.workflows, item as unknown as LocalWorkflow);
     }
   }
-  if (isRecord(value['task'])) await db.tasks.put(value['task'] as unknown as LocalTreeTask);
+  if (isRecord(value['task']))
+    await putCurrent(db.tasks, value['task'] as unknown as LocalTreeTask);
   if (isRecord(value['point']))
-    await db.timePoints.put(value['point'] as unknown as LocalTimePoint);
-  if (isRecord(value['note'])) await db.notes.put(value['note'] as unknown as LocalNote);
-  if (Array.isArray(value['steps'])) await db.taskSteps.bulkPut(value['steps'] as LocalTaskStep[]);
+    await putCurrent(db.timePoints, value['point'] as unknown as LocalTimePoint);
+  if (isRecord(value['note'])) await putCurrent(db.notes, value['note'] as unknown as LocalNote);
+  if (Array.isArray(value['steps']))
+    for (const step of value['steps']) await putCurrent(db.taskSteps, step);
   if (Array.isArray(value['placements']))
-    await db.placements.bulkPut(value['placements'] as LocalPlacement[]);
-  if (isRecord(value['folder'])) await db.folders.put(value['folder'] as unknown as LocalFolder);
+    for (const placement of value['placements']) await putCurrent(db.placements, placement);
+  if (isRecord(value['folder']))
+    await putCurrent(db.folders, value['folder'] as unknown as LocalFolder);
   if (isRecord(value['placement']))
-    await db.placements.put(value['placement'] as unknown as LocalPlacement);
+    await putCurrent(db.placements, value['placement'] as unknown as LocalPlacement);
   if (isRecord(value['workflow']))
-    await db.workflows.put(value['workflow'] as unknown as LocalWorkflow);
+    await putCurrent(db.workflows, value['workflow'] as unknown as LocalWorkflow);
   if (isRecord(value['stage']))
-    await db.workflowStages.put(value['stage'] as unknown as LocalWorkflowStage);
+    await putCurrent(db.workflowStages, value['stage'] as unknown as LocalWorkflowStage);
   if (isRecord(value['membership']))
-    await db.workflowTaskMemberships.put(
+    await putCurrent(
+      db.workflowTaskMemberships,
       value['membership'] as unknown as LocalWorkflowTaskMembership,
     );
   if (typeof value['id'] === 'string' && typeof value['type'] === 'string' && 'localDate' in value)
-    await db.timePoints.put(value as unknown as LocalTimePoint);
+    await putCurrent(db.timePoints, value as unknown as LocalTimePoint);
   if (
     pathname.startsWith('/v2/folders') &&
     typeof value['id'] === 'string' &&
     typeof value['parentFolderId'] !== 'undefined' &&
     typeof value['title'] === 'string'
   )
-    await db.folders.put(value as unknown as LocalFolder);
+    await putCurrent(db.folders, value as unknown as LocalFolder);
   else if (
     typeof value['id'] === 'string' &&
     typeof value['parentFolderId'] !== 'undefined' &&
     typeof value['title'] === 'string' &&
     typeof value['status'] === 'string'
   )
-    await db.tasks.put(value as unknown as LocalTreeTask);
+    await putCurrent(db.tasks, value as unknown as LocalTreeTask);
 }
 
 async function putV2Snapshot(db: DevTodoDatabase, value: Record<string, unknown>): Promise<void> {
@@ -2713,6 +2771,27 @@ async function readV2LocalInTransaction(
   params: URLSearchParams,
 ): Promise<unknown> {
   if (pathname === '/settings') return db.settings.toCollection().first();
+  if (pathname === '/today') {
+    const date = params.get('localDate');
+    if (!date) return undefined;
+    const point = await db.timePoints
+      .where('[type+localDate]')
+      .equals(['DATE', date])
+      .filter((row) => !row.deletedAt)
+      .first();
+    if (!point) return { point: null, items: [] };
+    const placements = sortByRank(
+      (await db.placements.where('timePointId').equals(point.id).toArray()).filter(
+        (row) => !row.deletedAt,
+      ),
+    );
+    const rows = await db.tasks.bulkGet(placements.map((row) => row.taskId));
+    const items = placements.flatMap((placement, index) => {
+      const task = rows[index];
+      return !task || !('parentFolderId' in task) || task.deletedAt ? [] : [{ ...placement, task }];
+    });
+    return { point, items };
+  }
   const folders = (await db.folders.toArray()) as LocalFolder[];
   const tasks = (await db.tasks.toArray())
     .map((row) => row as LocalTreeTask)
@@ -2807,9 +2886,13 @@ async function readV2LocalInTransaction(
   const taskDetail = /^\/tasks\/([^/]+)$/.exec(pathname);
   if (taskDetail) {
     const task = taskById.get(taskDetail[1]!);
-    if (!task) return undefined;
+    if (!task || task.deletedAt) return undefined;
     const note = await db.notes.where('taskId').equals(task.id).first();
-    const placements = await db.placements.where('taskId').equals(task.id).toArray();
+    const placements = await db.placements
+      .where('taskId')
+      .equals(task.id)
+      .filter((row) => !row.deletedAt)
+      .toArray();
     const steps = sortByRank(
       (await db.taskSteps.where('taskId').equals(task.id).toArray()).filter(
         (step) => !step.deletedAt,
@@ -2899,21 +2982,6 @@ async function readV2LocalInTransaction(
     };
   }
   const pointPlacements = /^\/time-points\/([^/]+)\/placements$/.exec(pathname);
-  if (pathname === '/today') {
-    const point = await db.timePoints
-      .filter(
-        (row) => row.type === 'DATE' && row.localDate === params.get('localDate') && !row.deletedAt,
-      )
-      .first();
-    if (!point) return { point: null, items: [] };
-    const taskMap = new Map(tasks.filter(visibleTask).map((task) => [task.id, task]));
-    const items = sortByRank(
-      (await db.placements.where('timePointId').equals(point.id).toArray()).filter(
-        (placement) => !placement.deletedAt && taskMap.has(placement.taskId),
-      ),
-    ).map((placement) => ({ ...placement, task: taskMap.get(placement.taskId)! }));
-    return { point, items };
-  }
   if (pointPlacements) {
     const taskMap = new Map(tasks.filter(visibleTask).map((task) => [task.id, task]));
     const items = sortByRank(

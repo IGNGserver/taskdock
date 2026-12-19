@@ -1,4 +1,5 @@
 import type { FolderDto, TaskDetailV2Dto, TaskStatus, TaskStepDto } from '@devtodo/contracts';
+import { localCacheGeneration } from '../local.js';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Maximize2, MoreHorizontal } from 'lucide-react';
 import { mutationV2, requestV2 } from '../api.js';
@@ -41,6 +42,7 @@ export function TaskDetailEditor({
 }) {
   const { settings } = useAuth();
   const { isTouch } = useDevice();
+  const [generation] = useState(localCacheGeneration);
   const [draft] = useState(() => {
     const existing = drafts.get(detail.task.id);
     if (existing) {
@@ -115,7 +117,9 @@ export function TaskDetailEditor({
     notify();
     const result = draft.queue
       .then(async () => {
-        if (draft.deleted) return false;
+        if (draft.deleted || generation !== localCacheGeneration() || draft.review.has(key))
+          return false;
+        if (key === 'delete-task' && draft.review.size) return false;
         try {
           await operation();
           delete draft.failures[key];
@@ -146,6 +150,8 @@ export function TaskDetailEditor({
   const saveTask = (patch: Partial<Pick<TaskDetailV2Dto['task'], 'title' | 'status'>>) =>
     save(patch.title !== undefined ? 'title' : 'status', async () => {
       const record = draft.record.task;
+      if (patch.title !== undefined && draft.title.trim() !== patch.title) return;
+      if (patch.status !== undefined && draft.status !== patch.status) return;
       if (patch.title !== undefined && !patch.title.trim()) throw new Error('任务标题不能为空');
       if (
         (patch.title === undefined || patch.title === record.title) &&
@@ -156,6 +162,7 @@ export function TaskDetailEditor({
         ...patch,
         baseVersion: record.version,
       })) as TaskDetailV2Dto['task'];
+      if (task.version < draft.record.task.version) return;
       draft.record = { ...draft.record, task };
       if (patch.title !== undefined && draft.title.trim() === patch.title) draft.title = task.title;
     });
@@ -168,17 +175,23 @@ export function TaskDetailEditor({
           contentMarkdown: content,
           baseVersion: draft.record.note.version,
         })) as TaskDetailV2Dto['note'];
-        draft.record = { ...draft.record, note };
+        if (note.version >= draft.record.note.version) draft.record = { ...draft.record, note };
       },
       () => saveNote(draft.note),
     );
   const saveCurrentNote = (): Promise<boolean> | undefined => {
     if (draft.deleted || draft.note === draft.record.note.contentMarkdown) return undefined;
     if (noteSavePromiseRef.current) return noteSavePromiseRef.current;
-    const promise = saveNote(draft.note);
-    const tracked = promise.finally(() => {
-      if (noteSavePromiseRef.current === tracked) noteSavePromiseRef.current = null;
-    });
+    const submitted = draft.note;
+    const tracked: Promise<boolean> = saveNote(submitted).then(
+      (saved): boolean | Promise<boolean> => {
+        if (noteSavePromiseRef.current === tracked) noteSavePromiseRef.current = null;
+        // A blur, close or timer during a slow save can join that save. Flush
+        // newer text as well, including a deliberate revert to the old value.
+        if (saved && draft.note !== submitted) return saveCurrentNote() ?? true;
+        return saved;
+      },
+    );
     noteSavePromiseRef.current = tracked;
     return tracked;
   };
@@ -327,20 +340,25 @@ export function TaskDetailEditor({
           local.status !== step.status)
       );
     });
-  const saveLabel = failures.length
-    ? '保存失败 · 内容已保留'
-    : draft.pending
-      ? '正在保存…'
-      : dirty
-        ? '编辑中'
-        : '已保存';
-  const noteSaveLabel = draft.failures.note
-    ? '保存失败 · 内容已保留'
-    : draft.pending
-      ? '正在保存…'
-      : draft.note !== draft.record.note.contentMarkdown
-        ? '编辑中'
-        : '已保存';
+  const review = [...draft.review.entries()];
+  const saveLabel = review.length
+    ? '等待核对 · 自动保存已暂停'
+    : failures.length
+      ? '保存失败 · 内容已保留'
+      : draft.pending
+        ? '正在保存…'
+        : dirty
+          ? '编辑中'
+          : '已保存';
+  const noteSaveLabel = draft.review.has('note')
+    ? '请返回详情核对中枢备注'
+    : draft.failures.note
+      ? '保存失败 · 内容已保留'
+      : draft.pending
+        ? '正在保存…'
+        : draft.note !== draft.record.note.contentMarkdown
+          ? '编辑中'
+          : '已保存';
 
   return (
     <div ref={editorRef} className="task-detail-v2 workspace-editor">
@@ -395,6 +413,49 @@ export function TaskDetailEditor({
       >
         {saveLabel}
       </span>
+      {review.length > 0 && (
+        <Alert
+          tone="error"
+          title="中枢内容有变化，已保留你的编辑"
+          action={
+            <Button
+              variant="text"
+              disabled={draft.pending > 0}
+              onClick={() => {
+                for (const [key, value] of review) {
+                  if (draft.review.get(key) === value) draft.review.delete(key);
+                }
+                notify();
+                flush();
+              }}
+            >
+              已核对，保存我的编辑
+            </Button>
+          }
+        >
+          {review.map(([key, value]) => (
+            <p
+              key={key}
+              style={{
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                maxHeight: '10rem',
+                overflow: 'auto',
+              }}
+            >
+              中枢
+              {key === 'title'
+                ? '标题'
+                : key === 'status'
+                  ? '状态'
+                  : key === 'note'
+                    ? '备注'
+                    : '步骤'}{' '}
+              {value || '（空）'}
+            </p>
+          ))}
+        </Alert>
+      )}
       {failures.length > 0 && (
         <Alert
           tone="error"

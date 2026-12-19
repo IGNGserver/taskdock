@@ -39,10 +39,16 @@ class ApiClientException(
     val errorCode: String?,
     val category: ApiFailureCategory,
     val serverMessage: String,
+    val reason: String? = null,
 ) : IOException("${category.name}: ${errorCode ?: "HTTP_$statusCode"}: $serverMessage")
 
 class ApiClient(private val authManager: SecureAuthManager, private val authRecoveryBudgetMs: Long = 15_000L) {
     private data class SessionRequest(val key: String, val token: String?, val origin: String)
+    val installedVersion by lazy {
+        val app = authManager.appContext
+        @Suppress("DEPRECATION")
+        app.packageManager.getPackageInfo(app.packageName, 0).versionName
+    }
     private val requestSession = ThreadLocal<SessionRequest>()
     private suspend fun <T> inSession(block: suspend CoroutineScope.() -> T): T {
         val binding = SessionRequest(authManager.sessionKey, authManager.accessToken, authManager.hubOrigin)
@@ -105,6 +111,8 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS)
+        // An API redirect can lead to a captive portal or an unrelated login origin.
+        .followRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .addInterceptor { chain ->
@@ -292,6 +300,12 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
                         val nextRefreshToken = result.refreshToken
                             ?.takeIf { it.isNotBlank() }
                             ?: candidate
+                        if (result.user.id != authManager.ownerId ||
+                            (result.hubId != null && authManager.verifiedHubId?.let { it != result.hubId } == true)) {
+                            // A restored session must never switch the open database.
+                            authManager.clearSession()
+                            return@use false
+                        }
                         authManager.setSessionTokens(result.accessToken, nextRefreshToken)
                         authManager.ownerId = result.user.id
                         authManager.username = result.user.username
@@ -345,7 +359,8 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
             }
         } catch (e: ApiClientException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: IOException) {
+            if (attempt == null) throw e
             null
         }
     }
@@ -422,11 +437,11 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
         }
     }
 
-    suspend fun pushSyncV2(mutations: List<Mutation>): Result<PushResult> = inSession {
+    suspend fun pushSyncV2(mutations: List<Mutation>, originalClientId: String): Result<PushResult> = inSession {
         try {
             val pushReq = V2PushRequest(
                 protocolVersion = 2,
-                clientId = authManager.clientId,
+                clientId = originalClientId,
                 mutations = mutations
             )
             val req = Request.Builder()
@@ -506,6 +521,10 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) { Result.failure(error) }
     }
+    suspend fun legacyProtocol(): Int {
+        val result = v2Request<JsonObject>("/sync/status").getOrThrow()
+        return result["protocolVersion"]?.jsonPrimitive?.intOrNull ?: error("无法验证同步协议")
+    }
     suspend fun syncCapabilities(): Result<SyncCapabilities> = v2Request("/sync/capabilities")
     suspend fun syncPreview(date: String, folderId: String? = null): Result<SyncPreview> = v2Request("/sync/preview?localDate=$date&parentFolderId=${folderId ?: "root"}")
     suspend fun createBootstrap(date: String): Result<BootstrapManifest> = v2Request("/sync/bootstrap", "{\"localDate\":\"$date\"}")
@@ -581,14 +600,17 @@ class ApiClient(private val authManager: SecureAuthManager, private val authReco
             ?: "${operation} failed with HTTP ${response.code}"
         val category = when {
             code == "AUTH_CHALLENGE_INVALID" -> ApiFailureCategory.REQUEST_REJECTED
-            response.code == 401 || response.code == 403 -> ApiFailureCategory.AUTH_REQUIRED
+            response.code == 401 -> ApiFailureCategory.AUTH_REQUIRED
             code == "SYNC_CURSOR_EXPIRED" -> ApiFailureCategory.CURSOR_EXPIRED
-            (response.code == 404 && code != "ENTITY_NOT_FOUND") || code == "CLIENT_UPGRADE_REQUIRED" || code == "SYNC_PROTOCOL_UNSUPPORTED" ->
+            code == "CLIENT_UPGRADE_REQUIRED" || code == "SYNC_PROTOCOL_UNSUPPORTED" ->
                 ApiFailureCategory.INCOMPATIBLE
             response.code >= 500 -> ApiFailureCategory.SERVER_UNAVAILABLE
             else -> ApiFailureCategory.REQUEST_REJECTED
         }
-        return ApiClientException(response.code, code, category, message)
+        val reason = (payload?.get("details") as? JsonObject)?.get("reason")?.jsonPrimitive?.contentOrNull
+        if (response.code == 404 && response.header("Content-Type")?.startsWith("text/html", ignoreCase = true) == true)
+            return ApiClientException(404, "INVALID_RESPONSE", ApiFailureCategory.REQUEST_REJECTED, "请检查代理")
+        return ApiClientException(response.code, code, category, message, reason)
     }
 }
 

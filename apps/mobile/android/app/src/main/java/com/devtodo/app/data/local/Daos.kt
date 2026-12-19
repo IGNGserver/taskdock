@@ -120,6 +120,9 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE ownerId = :ownerId AND deletedAt IS NULL")
     suspend fun getAllTreeTasks(ownerId: String): List<TaskEntity>
 
+    @Query("SELECT rank FROM tasks WHERE ownerId = :ownerId AND parentFolderId IS :parent AND status = 'TODO' AND archivedAt IS NULL AND deletedAt IS NULL")
+    suspend fun captureRanks(ownerId: String, parent: String?): List<String>
+
     @Query("SELECT id FROM tasks WHERE ownerId = :ownerId AND pendingSync = 1")
     suspend fun getPendingIds(ownerId: String): List<String>
 
@@ -435,6 +438,10 @@ interface ConflictDao {
 
     @Query("UPDATE conflicts SET resolvedAt = :resolvedAt WHERE mutationId = :mutationId AND ownerId = :ownerId AND resolvedAt IS NULL")
     suspend fun markResolvedByMutationId(mutationId: String, ownerId: String, resolvedAt: String)
+    @Query("UPDATE conflicts SET mutationId = :replacement WHERE ownerId = :ownerId AND mutationId = :mutationId AND resolvedAt IS NULL")
+    suspend fun reassign(mutationId: String, replacement: String, ownerId: String)
+    @Query("SELECT * FROM conflicts WHERE ownerId = :ownerId AND mutationId = :mutationId AND resolvedAt IS NULL ORDER BY id DESC LIMIT 1")
+    suspend fun unresolved(mutationId: String, ownerId: String): ConflictEntity?
 }
 
 @Dao
@@ -459,6 +466,8 @@ interface SyncJournalDao {
     suspend fun guard(items: List<SyncGuardEntity>)
     @Query("SELECT * FROM sync_guards")
     suspend fun guards(): List<SyncGuardEntity>
+    @Query("SELECT * FROM sync_guards WHERE mutationId = :id")
+    suspend fun guardsFor(id: String): List<SyncGuardEntity>
     @Query("DELETE FROM sync_guards WHERE mutationId = :id")
     suspend fun release(id: String)
     @Query("UPDATE sync_guards SET mutationId = :newMutationId WHERE mutationId = :oldMutationId")
@@ -473,6 +482,8 @@ interface SyncJournalDao {
     suspend fun removeDeferred(type: String, id: String)
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun seen(items: List<BootstrapRowEntity>)
+    @Query("SELECT COUNT(*) FROM bootstrap_rows WHERE entityType = '__page'")
+    suspend fun bootstrapPageCount(): Int
     @Query("DELETE FROM bootstrap_rows")
     suspend fun resetBootstrap()
 }

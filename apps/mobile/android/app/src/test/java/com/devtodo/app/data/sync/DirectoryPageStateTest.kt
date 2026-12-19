@@ -28,6 +28,14 @@ class DirectoryPageStateTest {
         assertNull(empty.nextCursor)
     }
 
+    @Test fun refreshKeepsPriorWindowUntilTheReplacementIsComplete() {
+        val cached = DirectoryPageState().merge(page("old", "shared"), false)
+        val partial = cached.merge(page("shared", "new", next = "more"), false)
+        assertEquals(setOf("old", "shared", "new"), partial.taskIds)
+        val done = partial.merge(page("last"), true)
+        assertEquals(setOf("shared", "new", "last"), done.taskIds)
+    }
+
     @Test fun lateFirstPageCannotHideLocallyAcceptedOrNewlyReceivedRows() {
         val state = DirectoryPageState(taskIds = setOf("local"), retainedTaskIds = setOf("local"))
         assertEquals(setOf("local", "server"), state.merge(page("server"), false).taskIds)

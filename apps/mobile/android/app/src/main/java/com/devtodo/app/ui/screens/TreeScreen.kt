@@ -72,34 +72,40 @@ fun TreeScreen(
     val pageLoads by viewModel.pageLoads.collectAsStateWithLifecycle()
     val directory = directoryPages["directory:${folderId ?: "root"}"]
     val pageLoad = pageLoads["directory:${folderId ?: "root"}"]
-    val todayTasks by viewModel.todayTasks.collectAsStateWithLifecycle()
+    val verified = rememberGlobalVerification(viewModel)
+    val todayRows by viewModel.today.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val matchingDate = todayRows.date == currentLocalDate(settings?.timezone ?: "Asia/Shanghai")
+    val todayTasks = if (matchingDate) todayRows.tasks else emptyList()
     val refreshing by viewModel.pullRefreshing.collectAsStateWithLifecycle()
     LaunchedEffect(folderId) { viewModel.prioritizeDirectory(folderId) }
 
-    val folders by remember(folderId) { viewModel.observeDirectoryFolders(folderId) }
-        .collectAsStateWithLifecycle(initialValue = viewModel.cachedDirectoryFolders(folderId))
+    val folderEmission by remember(folderId) { viewModel.observeDirectoryFolders(folderId) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val folders = folderEmission ?: viewModel.cachedDirectoryFolders(folderId)
 
     // `groupPins` remembers the status a row was loaded with so it stays in its
-    // group; `statusOverrides` is what the circle paints right now. Both mirror
-    // the web directory (`groupPins` / `statusOverrides` in TreePage.tsx).
+    // group. Task icons always use the Room value, including undo and rejection.
     val statusOverrides = remember { mutableStateMapOf<String, TaskStatus>() }
     val groupPins = remember { mutableStateMapOf<String, TaskStatus>() }
     var orderLock by remember { mutableStateOf<List<String>?>(null) }
     var cacheLimit by rememberSaveable(folderId) { mutableIntStateOf(100) }
-    val pinned = statusOverrides.keys.toList()
-    val tasks by remember(folderId, pinned, cacheLimit) { viewModel.observeDirectoryMembers(folderId, pinned, cacheLimit) }
-        .collectAsStateWithLifecycle(initialValue = viewModel.cachedDirectoryMembers(folderId))
+    val pinned = groupPins.keys.toList()
+    val taskEmission by remember(folderId, pinned, cacheLimit) { viewModel.observeDirectoryMembers(folderId, pinned, cacheLimit) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val tasks = taskEmission ?: viewModel.cachedDirectoryMembers(folderId)
     val counts by remember(folderId) { viewModel.observeDirectoryCounts(folderId) }
         .collectAsStateWithLifecycle(
             initialValue = viewModel.cachedDirectoryCounts(folderId) ?: com.devtodo.app.data.local.DirectoryCounts(),
         )
-    val visibleCounts = if (directory?.initialized == true)
-        com.devtodo.app.data.local.DirectoryCounts(tasks.size, tasks.count { it.status == TaskStatus.DONE }) else counts
+    val visibleCounts = com.devtodo.app.data.local.DirectoryCounts(tasks.size, tasks.count { it.status == TaskStatus.DONE })
+    val partial = !verified || directory?.nextCursor != null || counts.total > tasks.size ||
+        folderEmission == null || taskEmission == null || pageLoad?.error != null
 
     fun groupingStatus(row: TreeRow): TaskStatus = treeGroupingStatus(row, groupPins)
 
     fun displayTask(row: TreeRow): TaskEntity? =
-        row.task?.let { task -> statusOverrides[task.id]?.let { task.copy(status = it) } ?: task }
+        row.task
 
     fun displayFolder(row: TreeRow): FolderEntity? =
         row.folder?.let { folder -> statusOverrides[folder.id]?.let { folder.copy(status = it) } ?: folder }
@@ -124,8 +130,8 @@ fun TreeScreen(
     }
     val enteredAt = remember(folderId) { System.nanoTime() }
     var firstContentRecorded by remember(folderId) { mutableStateOf(false) }
-    LaunchedEffect(rows.isNotEmpty(), directory?.initialized) {
-        if (!firstContentRecorded && (rows.isNotEmpty() || directory?.initialized == true)) {
+    LaunchedEffect(rows.isNotEmpty(), partial) {
+        if (!firstContentRecorded && (rows.isNotEmpty() || !partial)) {
             withFrameNanos { }
             firstContentRecorded = true
             android.util.Log.d("TaskDockSync", "frame=directory elapsedMs=${(System.nanoTime() - enteredAt) / 1_000_000} rows=${rows.size} networkPage=${directory?.initialized == true}")
@@ -135,7 +141,6 @@ fun TreeScreen(
     fun changeStatus(row: TreeRow, nextStatus: TaskStatus) {
         val task = row.task ?: return
         if (orderLock == null) orderLock = rows.map { "${it.kind}:${it.id}" }
-        statusOverrides[task.id] = nextStatus
         if (task.id !in groupPins) groupPins[task.id] = row.status
         viewModel.updateTaskStatus(task, nextStatus)
     }
@@ -211,7 +216,7 @@ fun TreeScreen(
         val headerItems =
             (if (folderId == null) 2 else 1) +
                 (if (directory?.nextCursor != null) 1 else 0) +
-                (if (directory?.initialized != true && counts.total > cacheLimit) 1 else 0)
+                (if (counts.total > tasks.size) 1 else 0)
         listState.animateScrollToItem(index + headerItems)
     }
 
@@ -295,7 +300,7 @@ fun TreeScreen(
         val visibleRows = rows.filter {
             it.folder != null || groupingStatus(it) != TaskStatus.DONE || showCompleted
         }
-        val completedCount = counts.done
+        val completedCount = rows.count { it.task != null && groupingStatus(it) == TaskStatus.DONE }
 
         PullToRefreshBox(
             isRefreshing = refreshing,
@@ -319,6 +324,7 @@ fun TreeScreen(
                             ExpressiveSmartDashboard(
                                 todayCount = todayTasks.count { it.first.status != TaskStatus.DONE },
                                 todayTotal = todayTasks.size,
+                                todayComplete = verified && matchingDate,
                                 onNavigate = onNavigateToShortcut,
                                 compactLandscape = adaptive.isCompactLandscape,
                             )
@@ -350,7 +356,7 @@ fun TreeScreen(
                             }
                         }
                     }
-                    if (directory?.initialized != true && counts.total > cacheLimit) {
+                    if (counts.total > tasks.size) {
                         item(key = "load-cached-directory-page") {
                             TextButton(onClick = { cacheLimit += 100 }, modifier = Modifier.fillMaxWidth()) {
                                 Text("显示更多已缓存任务")
@@ -439,8 +445,8 @@ fun TreeScreen(
                         }
                     }
 
-                    if (rows.isEmpty() && directory?.initialized != true && !loadProgress.complete) {
-                        item { Text(if (pageLoad?.error != null) "目录加载失败，已有缓存保留，可下拉重试。" else "正在加载目录数据…", Modifier.padding(16.dp)) }
+                    if (rows.isEmpty() && partial) {
+                        item { Text(if (pageLoad?.error != null) "目录加载失败，已有缓存保留，可下拉重试。" else "本机尚无可显示的目录项，请查看顶部核验状态。", Modifier.padding(16.dp)) }
                     } else if (rows.isEmpty()) {
                         item {
                             EmptyState(
@@ -645,13 +651,15 @@ fun TreeScreen(
 @Composable
 private fun ExpressiveSmartDashboard(
     todayCount: Int,
+    todayComplete: Boolean,
     todayTotal: Int,
     onNavigate: (String) -> Unit,
     compactLandscape: Boolean = false,
 ) {
     val scheme = MaterialTheme.colorScheme
     val largeText = LocalDensity.current.fontScale >= 1.4f
-    val completion = if (todayTotal == 0) "暂无安排" else "${todayTotal - todayCount} / $todayTotal 完成"
+    val pendingLabel = if (todayComplete) "$todayCount 件待办" else "已加载 $todayCount 件待办"
+    val completion = if (!todayComplete) "今日安排尚未核验" else if (todayTotal == 0) "暂无安排" else "${todayTotal - todayCount} / $todayTotal 完成"
     val shortcuts = listOf(
         Triple("日历", Icons.Default.CalendarToday, Screen.Time.route),
         Triple("流程", Icons.Default.AccountTree, Screen.Workflows.route),
@@ -686,7 +694,7 @@ private fun ExpressiveSmartDashboard(
                     ) {
                         Text("今天", style = MaterialTheme.typography.titleSmall, color = scheme.onPrimaryContainer)
                         Text(
-                            "$todayCount 件待办",
+                            pendingLabel,
                             style = MaterialTheme.typography.titleMedium,
                             color = scheme.onPrimaryContainer,
                             modifier = Modifier.weight(1f),
@@ -715,7 +723,7 @@ private fun ExpressiveSmartDashboard(
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("今天", style = MaterialTheme.typography.titleMedium, color = scheme.onPrimaryContainer)
-                        Text("$todayCount 件待办", style = MaterialTheme.typography.titleLarge,
+                        Text(pendingLabel, style = MaterialTheme.typography.titleLarge,
                             color = scheme.onPrimaryContainer, modifier = Modifier.weight(1f))
                         if (!largeText) Text(completion, style = MaterialTheme.typography.bodySmall, color = scheme.onPrimaryContainer)
                     }
@@ -794,7 +802,7 @@ private fun DirectoryDetailPlaceholder(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
                 Text(
-                    text = "$folderCount 个目录 · $taskCount 项任务 · $doneCount 项已完成",
+                    text = "已显示 $folderCount 个目录 · $taskCount 项任务 · $doneCount 项已完成",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -836,7 +844,7 @@ private fun DirectorySectionHeader(
                 fontWeight = FontWeight.Medium,
             )
             Text(
-                text = "$folderCount 个目录 · $rootTaskCount 条任务",
+                text = "已显示 $folderCount 个目录 · $rootTaskCount 条任务",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -895,7 +903,7 @@ private fun DirectoryOverview(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "$folderCount 个子目录 · $taskCount 条任务 · $pendingCount 项待办",
+                    text = "已显示 $folderCount 个子目录 · $taskCount 条任务 · $pendingCount 项待办",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

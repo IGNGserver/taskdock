@@ -142,6 +142,7 @@ import {
 import { useDevice } from './device.js';
 import { useDismissibleMenu } from './components/m3e/behavior.js';
 import { PwaInstallButton, PwaLifecycleNotice } from './pwa.js';
+import { PageFreshness, SyncNotice } from './components/sync-notice.js';
 import { ErrorBoundary, TaskDetailErrorFallback } from './components/error-boundary.js';
 import { LazyPageBoundary } from './components/lazy-page-boundary.js';
 import { TaskDetailV2Overlay } from './components/task-detail-overlay.js';
@@ -271,7 +272,7 @@ export function App() {
     ) : auth.status === 'anonymous' ? (
       <LoginScreen initialized={auth.initialized} />
     ) : (
-      <AuthenticatedApp />
+      <AuthenticatedApp key={auth.db?.name} />
     );
   const showPwaNotice =
     !isNativeClient() &&
@@ -607,6 +608,7 @@ function AuthenticatedApp() {
             </>
           }
         />
+        <SyncNotice />
         <div className="workspace-body">
           <div ref={pageWrapRef} className="page-wrap">
             <div key={topRoute} className="route-transition">
@@ -836,9 +838,25 @@ function LoginScreen({ initialized }: { initialized: boolean }) {
           <span>TaskDock</span>
         </div>
         <p className="eyebrow">PERSONAL DEV WORKSPACE</p>
-        <h1>{hubInitialized ? '欢迎回来' : '等待服务器准备就绪'}</h1>
+        <h1>
+          {hubInitialized
+            ? '欢迎回来'
+            : auth.authNotice
+              ? '暂时无法连接中枢'
+              : '等待服务器准备就绪'}
+        </h1>
         <p className="auth-intro">一个任务本体，多处安排。离线时也能继续捕获和整理。</p>
-        {!hubInitialized && (
+        {auth.authNotice && (
+          <Alert
+            tone="info"
+            action={
+              !hubInitialized && <Button onClick={() => void auth.refresh()}>重新连接</Button>
+            }
+          >
+            {auth.authNotice}
+          </Alert>
+        )}
+        {!hubInitialized && !auth.authNotice && (
           <Alert tone="info" title="请先完成服务器初始化">
             请让管理员在服务器端完成首次初始化，完成后刷新此页面即可登录。
           </Alert>
@@ -1402,10 +1420,51 @@ function CommandPalette({
 }
 
 function TodayPage({ onOpenTask }: { onOpenTask: (id: string) => void }) {
-  const { isPhone } = useDevice();
   const { settings } = useAuth();
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
+  const [, updateDay] = useState(0);
+  useEffect(() => {
+    const tick = () => updateDay((n) => n + 1);
+    window.addEventListener('devtodo:foreground', tick);
+    const timer = window.setInterval(tick, 30_000);
+    return () => {
+      window.removeEventListener('devtodo:foreground', tick);
+      window.clearInterval(timer);
+    };
+  }, []);
   const localDate = todayInTimezone(settings?.timezone ?? 'Asia/Shanghai');
+  return (
+    <>
+      <TodayList
+        key={localDate}
+        onOpenTask={onOpenTask}
+        localDate={localDate}
+        onCapture={() => setQuickCaptureOpen(true)}
+      />
+      <MobileQuickCaptureSheet
+        open={quickCaptureOpen}
+        onClose={() => setQuickCaptureOpen(false)}
+        title="添加今日任务"
+        placeholder="今天要做什么？"
+        onSubmit={async (title) => {
+          await quickCaptureV2({ parentFolderId: null, title, localDate });
+          notifyDataChanged();
+        }}
+      />
+    </>
+  );
+}
+
+function TodayList({
+  onOpenTask,
+  localDate,
+  onCapture,
+}: {
+  onOpenTask: (id: string) => void;
+  localDate: string;
+  onCapture: () => void;
+}) {
+  const { isPhone } = useDevice();
   const loader = useCallback(async () => {
     try {
       return await requestV2<{ point: TimePointDto | null; items: PlacementWithTask[] }>(
@@ -1520,6 +1579,7 @@ function TodayPage({ onOpenTask }: { onOpenTask: (id: string) => void }) {
           </Toolbar>
         }
       />
+      {hasData && <PageFreshness path={`/today?localDate=${localDate}`} reload={reload} />}
       {hasData && total > 0 && (
         <div className="today-progress-summary" aria-label="今日进度">
           <span>
@@ -1551,8 +1611,16 @@ function TodayPage({ onOpenTask }: { onOpenTask: (id: string) => void }) {
               onOpenTask={onOpenTask}
               onChanged={reload}
               onMove={movePlacement}
-              emptyTitle="今天还没有安排"
-              emptyDescription="从目录选择任务，安排到今天。"
+              emptyTitle={
+                done.length ? '当前没有未完成项' : error ? '今日安排待核实' : '今天还没有安排'
+              }
+              emptyDescription={
+                done.length
+                  ? `已完成 ${done.length} 项，可展开已完成列表查看。`
+                  : error
+                    ? '刷新失败，请重试。'
+                    : '从目录选择任务，安排到今天。'
+              }
               emptyAction={
                 data.point ? (
                   <Button
@@ -1619,24 +1687,13 @@ function TodayPage({ onOpenTask }: { onOpenTask: (id: string) => void }) {
             variant="filled"
             size="l"
             label="快速创建任务"
-            onClick={() => setQuickCaptureOpen(true)}
+            onClick={onCapture}
             className="m3e-button--fab-mobile"
           >
             <Plus size={26} />
           </IconButton>
         </div>
       )}
-      <MobileQuickCaptureSheet
-        open={quickCaptureOpen}
-        onClose={() => setQuickCaptureOpen(false)}
-        title="添加今日任务"
-        placeholder="今天要做什么？"
-        onSubmit={async (title) => {
-          await quickCaptureV2({ parentFolderId: null, title, localDate });
-          await reload();
-          notifyDataChanged(reload);
-        }}
-      />
     </div>
   );
 }
@@ -3510,6 +3567,10 @@ function CalendarPage({ onOpenTask }: { onOpenTask: (id: string) => void }) {
 
 function SettingsPage() {
   const auth = useAuth();
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash === '#sync') document.getElementById('sync')?.scrollIntoView();
+  }, [hash]);
   const [networkMode, updateNetworkMode] = useState<NetworkMode>(getNetworkMode);
   const [timezone, setTimezone] = useState(auth.settings?.timezone ?? 'Asia/Shanghai');
   const [weekStartsOn, setWeekStartsOn] = useState<0 | 1>(auth.settings?.weekStartsOn ?? 1);
@@ -3542,6 +3603,7 @@ function SettingsPage() {
   return (
     <div className="page narrow-page">
       <PageHeader eyebrow="PREFERENCES" title="设置" />
+      <SyncNotice details />
       <PwaInstallButton />
       {isNativeClient() && <HubSettingsSection />}
       <form className="settings-form" onSubmit={save}>
@@ -3600,7 +3662,10 @@ function SettingsPage() {
           />
           <p className="field-help">日期任务使用此时区的本地日期；不会把 UTC 日期直接展示给你。</p>
         </div>
+        <div id="sync" />
         <Disclosure
+          key={hash}
+          defaultOpen={hash === '#sync'}
           className="m3e-disclosure--settings-advanced"
           title="高级同步与故障处理"
           description="只在出现冲突或同步停滞时打开"
@@ -4189,6 +4254,7 @@ function ConflictInboxItem({
       await engine.resolveConflict(item.id, strategy, value);
       await onResolved();
       window.dispatchEvent(new Event('devtodo:data-changed'));
+      void engine.sync().catch(() => undefined);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '冲突处理失败');
     }
@@ -4250,6 +4316,7 @@ function ConflictInboxItem({
 
 function RejectedMutationSection() {
   const { db, engine } = useAuth();
+  const [failure, setFailure] = useState('');
   const [items, setItems] = useState<OutboxItem[]>([]);
   const [upgradePending, setUpgradePending] = useState<UpgradePendingMutation[]>([]);
   const reload = useCallback(async () => {
@@ -4280,6 +4347,7 @@ function RejectedMutationSection() {
       title="待重试的失败操作 / 升级待处理项"
       description="服务器拒绝的本地操作或未完成协议升级项已暂停，不会在后台无限重复提交。"
     >
+      {failure && <Alert tone="error">{failure}</Alert>}
       <div className="rejected-inbox__header-actions">
         <Button
           variant="tonal"
@@ -4329,10 +4397,13 @@ function RejectedMutationSection() {
               size="s"
               type="button"
               onClick={() =>
-                void engine?.retryRejectedMutation(item.mutationId).then(() => {
-                  void reload();
-                  void engine.sync().catch(() => undefined);
-                })
+                void engine
+                  ?.retryRejectedMutation(item.mutationId)
+                  .then(() => {
+                    void reload();
+                    void engine.sync().catch(() => undefined);
+                  })
+                  .catch(() => setFailure('重试未完成，请检查本机存储和网络'))
               }
             >
               重试
@@ -4341,9 +4412,13 @@ function RejectedMutationSection() {
               variant="text"
               className="m3e-button--danger-text"
               type="button"
-              onClick={() =>
-                void engine?.discardRejectedMutation(item.mutationId).then(() => void reload())
-              }
+              onClick={() => {
+                if (!window.confirm('丢弃此操作及依赖它的本地改动？建议先导出待处理项。')) return;
+                void engine
+                  ?.discardRejectedMutation(item.mutationId)
+                  .then(reload)
+                  .catch(() => setFailure('无法取得一致的中枢快照，本地改动仍保留，请稍后重试'));
+              }}
             >
               丢弃
             </Button>

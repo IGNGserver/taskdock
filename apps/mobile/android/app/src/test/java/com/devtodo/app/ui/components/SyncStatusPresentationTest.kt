@@ -60,7 +60,7 @@ class SyncStatusPresentationTest {
         val content = resolve(state = SyncState.SYNCING, recent = false, checking = true)
 
         assertEquals(SyncBannerMode.COMPACT, content.mode)
-        assertEquals("显示缓存 · 正在检查中枢更新", content.message)
+        assertEquals("显示缓存 · 正在检查中枢更新 · $checked", content.message)
         assertTrue(content.showProgress)
         assertFalse(content.showRetry)
     }
@@ -91,7 +91,7 @@ class SyncStatusPresentationTest {
         )
 
         assertEquals(SyncBannerMode.COMPACT, content.mode)
-        assertEquals("后台加载 1/3 批 · 已有数据可用", content.message)
+        assertEquals("后台加载 1/3 批 · 已有数据可用 · $checked", content.message)
         assertTrue(content.showProgress)
         assertFalse(content.showRetry)
     }
@@ -106,11 +106,20 @@ class SyncStatusPresentationTest {
     }
 
     @Test
-    fun pageFailureIsIgnoredWhileGlobalDataIsFresh() {
+    fun pageFailureIsReportedWhileGlobalDataIsFresh() {
         val content = resolve(pageError = "preview failed")
 
-        assertEquals(SyncBannerMode.COMPACT, content.mode)
-        assertFalse(content.message.contains("更新失败"))
+        assertEquals(SyncBannerMode.WARNING, content.mode)
+        assertTrue(content.message.contains("更新失败"))
+        assertTrue(content.showRetry)
+    }
+
+    @Test
+    fun offlineAndBootstrapIncludeBacklogAndTimestamp() {
+        val offline = resolve(state = SyncState.OFFLINE, pendingCount = 2)
+        assertTrue(offline.detail!!.contains("$checked · 2 项待同步"))
+        val syncing = resolve(progress = LoadProgress("bootstrap", 1, 3), pendingCount = 3)
+        assertTrue(syncing.message.contains("3 项待同步"))
     }
 
     @Test

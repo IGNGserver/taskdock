@@ -79,10 +79,15 @@ fun LoginScreen(viewModel: MainViewModel, onLoginSuccess: () -> Unit) {
                         is ApiClientException ->
                             when (error.category) {
                                 ApiFailureCategory.AUTH_REQUIRED -> "账号或密码错误，或登录会话已失效"
-                                ApiFailureCategory.INCOMPATIBLE -> "服务器版本不兼容，请升级服务器后重试"
+                                ApiFailureCategory.INCOMPATIBLE -> if (error.errorCode == "CLIENT_UPGRADE_REQUIRED")
+                                    "请先更新 TaskDock 客户端" else "同步协议不兼容，请检查客户端和中枢版本"
                                 ApiFailureCategory.SERVER_UNAVAILABLE -> "服务器暂不可用（HTTP ${error.statusCode}），请检查后端服务"
                                 ApiFailureCategory.REQUEST_REJECTED -> {
-                                    if (error.errorCode == "AUTH_CHALLENGE_INVALID") {
+                                    if (error.statusCode == 403) {
+                                        "访问被拒绝，请检查账号权限和代理访问规则"
+                                    } else if (error.statusCode == 404 || error.statusCode in 300..399) {
+                                        "未找到登录接口，请检查中枢地址和反向代理"
+                                    } else if (error.errorCode == "AUTH_CHALLENGE_INVALID") {
                                         "反向代理拦截了原生认证请求，请确保代理透传了客户端标头 (AUTH_CHALLENGE_INVALID)"
                                     } else {
                                         error.serverMessage
@@ -92,7 +97,7 @@ fun LoginScreen(viewModel: MainViewModel, onLoginSuccess: () -> Unit) {
                             }
                         is java.net.UnknownHostException -> "无法解析中枢域名，请检查服务器地址是否正确"
                         is java.net.SocketTimeoutException -> "连接中枢超时，请检查网络质量或代理穿透状态"
-                        is javax.net.ssl.SSLException -> "SSL 证书握手失败，若使用自签名证书请改用 HTTPS 穿透有效证书或 HTTP 内网直连"
+                        is javax.net.ssl.SSLException -> "安全连接失败，请检查中枢证书、域名和设备时间"
                         is java.io.IOException -> error.message?.takeIf { it.isNotBlank() } ?: "无法连接服务器，请检查网络和服务器地址"
                         else -> "登录失败，请检查服务器地址、账号和密码"
                     }

@@ -39,15 +39,16 @@ fun TodayV2Screen(
     onNavigateToTree: ((String?, String?) -> Unit)? = null,
     onBack: (() -> Unit)? = null,
 ) {
-    val scheduled by viewModel.todayTasks.collectAsStateWithLifecycle()
+    val rows by viewModel.today.collectAsStateWithLifecycle()
     val folders by viewModel.foldersV2.collectAsStateWithLifecycle()
     val folderAggregates by viewModel.folderAggregates.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val ready by viewModel.dataReady.collectAsStateWithLifecycle()
-    val loadProgress by viewModel.loadProgress.collectAsStateWithLifecycle()
     val refreshing by viewModel.pullRefreshing.collectAsStateWithLifecycle()
     val timezone = settings?.timezone ?: "Asia/Shanghai"
     val today = currentLocalDate(timezone)
+    val complete = rememberGlobalVerification(viewModel) && rows.date == today && ready
+    val scheduled = if (rows.date == today) rows.tasks else emptyList()
     val todayLabel = SimpleDateFormat("M月d日 EEEE", Locale.CHINESE).apply {
         timeZone = TimeZone.getTimeZone(timezone)
     }.format(Date())
@@ -58,6 +59,15 @@ fun TodayV2Screen(
     val adaptive = LocalAdaptiveInfo.current
     // Kept outside the Scaffold content so the navigation back stack restores it.
     val listState = rememberLazyListState()
+    val enteredAt = remember(today) { System.nanoTime() }
+    var recorded by remember(today) { mutableStateOf(false) }
+    LaunchedEffect(scheduled.isNotEmpty(), complete) {
+        if (!recorded && (scheduled.isNotEmpty() || complete)) {
+            withFrameNanos { }
+            recorded = true
+            android.util.Log.d("TaskDockSync", "frame=today elapsedMs=${(System.nanoTime() - enteredAt) / 1_000_000} rows=${scheduled.size} verified=$complete")
+        }
+    }
     val done = scheduled.count { it.first.status == TaskStatus.DONE }
     val total = scheduled.size
     val pending = total - done
@@ -113,7 +123,8 @@ fun TodayV2Screen(
                             ) {
                                 Text(todayLabel, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
                                 Text(when {
-                                    total == 0 && !loadProgress.complete -> "正在恢复今日安排"
+                                    !complete && total == 0 -> "今日安排尚未核验"
+                                    !complete -> "已加载 $total 件，其中 $pending 件待办"
                                     total == 0 -> "从一件小事开始"
                                     pending == 0 -> "今天的安排已完成"
                                     else -> "还有 $pending 件待办"
@@ -121,7 +132,7 @@ fun TodayV2Screen(
                                 if (total > 0) {
                                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(6.dp),
                                         color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f))
-                                    Text("已完成 $done / $total", style = MaterialTheme.typography.bodyMedium,
+                                    Text(if (complete) "已完成 $done / $total" else "已加载的安排中完成 $done / $total", style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer)
                                 }
                                 Row(
@@ -132,7 +143,7 @@ fun TodayV2Screen(
                                     TextButton(onClick = { chooseExisting = true }, contentPadding = PaddingValues(horizontal = 0.dp)) {
                                         Text("从已有任务中挑选")
                                     }
-                                    if (pending > 0) {
+                                    if (pending > 0 && complete) {
                                         FilledTonalButton(
                                             onClick = { viewModel.rolloverTasks(today) },
                                             shape = TaskDockShapes.FullPill,
@@ -145,7 +156,7 @@ fun TodayV2Screen(
                             }
                         }
                     }
-                    if (scheduled.isEmpty() && (!ready || !loadProgress.complete)) {
+                    if (scheduled.isEmpty() && !complete) {
                         item { Text("今日安排尚未加载完整，请查看顶部更新状态。", Modifier.padding(16.dp)) }
                     } else if (scheduled.isEmpty()) {
                         item {

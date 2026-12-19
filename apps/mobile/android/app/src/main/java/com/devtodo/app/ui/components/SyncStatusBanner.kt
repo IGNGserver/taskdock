@@ -23,7 +23,22 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun SyncStatusBanner(viewModel: MainViewModel, pageKey: String) {
+internal fun rememberGlobalVerification(viewModel: MainViewModel): Boolean {
+    val confirmedAt by viewModel.lastConfirmedAt.collectAsStateWithLifecycle()
+    val progress by viewModel.loadProgress.collectAsStateWithLifecycle()
+    val state by viewModel.syncState.collectAsStateWithLifecycle()
+    val now by produceState(System.currentTimeMillis(), confirmedAt) {
+        while (true) {
+            value = System.currentTimeMillis()
+            delay(15_000)
+        }
+    }
+    return progress.complete && (state == SyncState.IDLE || state == SyncState.SYNCING) &&
+        isRecentlyConfirmed(confirmedAt, now, viewModel.freshnessWindowMs)
+}
+
+@Composable
+fun SyncStatusBanner(viewModel: MainViewModel, pageKey: String, openSettings: () -> Unit = {}) {
     val state by viewModel.syncState.collectAsStateWithLifecycle()
     val progress by viewModel.loadProgress.collectAsStateWithLifecycle()
     val cached by viewModel.hasCachedData.collectAsStateWithLifecycle()
@@ -33,23 +48,30 @@ fun SyncStatusBanner(viewModel: MainViewModel, pageKey: String) {
     val pending by viewModel.pendingOutboxItems.collectAsStateWithLifecycle()
     val page = pages[pageKey]
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(confirmedAt) {
+    LaunchedEffect(confirmedAt, page?.loadedAt) {
         while (true) {
             now = System.currentTimeMillis()
             delay(15_000)
         }
     }
     val recent = isRecentlyConfirmed(confirmedAt, now, viewModel.freshnessWindowMs)
-    val pageVerified = page?.let { it.error == null && isRecentlyConfirmed(it.loadedAt, now, viewModel.freshnessWindowMs) } == true
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val dateMatches = pageKey != "today" ||
+        page?.localDate == com.devtodo.app.ui.screens.currentLocalDate(settings?.timezone ?: "Asia/Shanghai", Date(now))
+    val pageVerified = dateMatches && page?.let {
+        it.error == null && isRecentlyConfirmed(it.loadedAt, now, viewModel.freshnessWindowMs)
+    } == true
     val checking = state == SyncState.SYNCING || page?.loading == true
-    val checkedLabel =
-        if (pageVerified) {
-            "当前页面已更新"
-        } else if (confirmedAt > 0) {
-            "上次核验 ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(confirmedAt))}"
-        } else {
-            "尚未完成中枢核验"
-        }
+    fun time(at: Long) = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(at))
+    val checkedLabel = listOfNotNull(
+        when {
+            page?.unsupported == true -> "本页随全局更新"
+            !dateMatches || page == null || page.loadedAt == 0L -> null
+            page.partial -> "部分页面数据 ${time(page.loadedAt)}"
+            else -> "本页读取 ${time(page.loadedAt)}"
+        },
+        if (confirmedAt > 0) "全局上次核验 ${time(confirmedAt)}" else "全局尚未核验",
+    ).joinToString(" · ")
     val content = resolveSyncBanner(
         state = state,
         progress = progress,
@@ -57,12 +79,15 @@ fun SyncStatusBanner(viewModel: MainViewModel, pageKey: String) {
         recent = recent,
         checking = checking,
         pageError = page?.error,
-        pendingCount = pending.size,
+        pendingCount = pending.count {
+            it.lastError?.startsWith("CONFLICT:") != true && it.lastError?.startsWith("TERMINAL:") != true
+        },
         lastSyncError = error,
         checkedLabel = checkedLabel,
         pageVerified = pageVerified,
         pendingIssue = when {
             pending.any { it.lastError?.startsWith("CONFLICT:") == true } -> "有同步冲突需要处理"
+            pending.any { it.lastError?.startsWith("TERMINAL:CLIENT_UPGRADE_REQUIRED") == true } -> "请更新客户端后处理本地操作"
             pending.any { it.lastError?.startsWith("TERMINAL:") == true } -> "有本地操作被中枢拒绝"
             else -> null
         },
@@ -116,7 +141,11 @@ fun SyncStatusBanner(viewModel: MainViewModel, pageKey: String) {
                         Text(it, style = MaterialTheme.typography.labelSmall)
                     }
                 }
-                if (content.showRetry) {
+                if (state == SyncState.INCOMPATIBLE) {
+                    TextButton(onClick = viewModel::checkHubCompatibility) { Text("复查") }
+                } else if (!content.showRetry && pending.isNotEmpty()) {
+                    TextButton(onClick = openSettings) { Text("查看") }
+                } else if (content.showRetry) {
                     TextButton(onClick = viewModel::retryCurrentPage) { Text("重试") }
                 }
             }

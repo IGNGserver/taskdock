@@ -70,6 +70,8 @@ declare module 'fastify' {
   interface FastifyRequest {
     auth?: { ownerId: string; deviceId: string };
     syncStartedAt?: number;
+    syncHandlerAt?: number;
+    syncSerializedAt?: number;
   }
 }
 
@@ -287,15 +289,32 @@ export async function buildServer(
     )
       request.syncStartedAt = performance.now();
   });
+  app.addHook('preSerialization', async (request, _reply, payload) => {
+    if (request.syncHandlerAt !== undefined) request.syncSerializedAt = performance.now();
+    return payload;
+  });
   app.addHook('onSend', async (request, reply, payload) => {
     if (request.syncStartedAt !== undefined) {
-      const durationMs = performance.now() - request.syncStartedAt;
-      reply.header('Server-Timing', `sync;dur=${durationMs.toFixed(1)}`);
-      reply.header('X-Request-Id', request.id);
+      const end = performance.now();
+      const durationMs = end - request.syncStartedAt;
+      const stages: Record<string, number> = { sync: durationMs };
+      if (request.syncHandlerAt !== undefined && request.syncSerializedAt !== undefined) {
+        stages.prepare = request.syncHandlerAt - request.syncStartedAt;
+        stages.handler = request.syncSerializedAt - request.syncHandlerAt;
+        stages.serialize = end - request.syncSerializedAt;
+      }
+      reply.header(
+        'Server-Timing',
+        Object.entries(stages)
+          .map(([name, ms]) => `${name};dur=${ms.toFixed(1)}`)
+          .join(', '),
+      );
       request.log.info({
         event: 'sync.response',
+        requestId: reply.getHeader('X-Request-Id'),
         route: request.routeOptions.url,
         durationMs,
+        stages,
         bytes: typeof payload === 'string' ? Buffer.byteLength(payload) : undefined,
         status: reply.statusCode,
       });
@@ -320,6 +339,7 @@ export async function buildServer(
   await app.register(cookie);
   await app.register(cors, {
     credentials: true,
+    exposedHeaders: ['X-Request-Id', 'X-TaskDock-Version', 'Server-Timing'],
     origin: (origin, callback) => {
       if (!origin || nativeOrigins.includes(origin)) callback(null, true);
       else callback(null, false);
@@ -390,6 +410,8 @@ export async function buildServer(
     const requestId = validRequestId(request.headers['x-request-id']) ?? request.id;
     reply.header('X-Request-Id', requestId);
     reply.header('X-TaskDock-Version', config.appVersion);
+    if (/^\/(?:version|api\/v1\/bootstrap\/status)(?:\?|$)/.test(request.url))
+      reply.header('Cache-Control', 'no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     reply.header('X-Frame-Options', 'DENY');
@@ -438,7 +460,15 @@ export async function buildServer(
       cache: cache.enabled ? (cacheOk ? 'ok' : 'degraded') : 'disabled',
     };
   });
+  const compatibility = {
+    serverVersion: config.appVersion,
+    schemaVersion: 2,
+    supportedApiVersions: [2],
+    supportedSyncProtocols: [2],
+    minClientVersion: '2.0.0',
+  };
   app.get('/version', async () => ({
+    ...compatibility,
     appVersion: config.appVersion,
     commitSha: process.env['COMMIT_SHA'] ?? 'local',
     buildTime: process.env['BUILD_TIME'] ?? null,
@@ -449,6 +479,8 @@ export async function buildServer(
     async (api) => {
       api.get('/bootstrap/status', async () => ({
         initialized: await store.hasOwner(),
+        version: config.appVersion,
+        ...compatibility,
       }));
 
       api.post('/bootstrap', async (request, reply) => {
@@ -1051,7 +1083,7 @@ export async function buildServer(
   );
 
   const tree = treeStoreFor(store, cache);
-  registerV2Routes(app, auth, tree, mcpOAuth);
+  registerV2Routes(app, auth, tree, mcpOAuth, { ...compatibility, hubId });
   if (config.mcpEnabled) {
     registerMcpRoutes(app, {
       config,
@@ -1114,6 +1146,14 @@ function registerV2Routes(
   auth: AuthService,
   tree: V2TreeStore,
   mcpOAuth: McpOAuthService,
+  compatibility: {
+    serverVersion: string;
+    minClientVersion: string;
+    schemaVersion: number;
+    supportedApiVersions: number[];
+    supportedSyncProtocols: number[];
+    hubId: string;
+  },
 ): void {
   app.register(
     async (api) => {
@@ -1132,7 +1172,9 @@ function registerV2Routes(
         if (
           request.auth &&
           !request.url.startsWith('/api/v2/sync/') &&
-          !(request.method === 'GET' && /^\/api\/v2\/today(?:\?.*)?$/.test(request.url)) &&
+          !(
+            request.method === 'GET' && /^\/api\/v2\/(?:today|status)(?:\?.*)?$/.test(request.url)
+          ) &&
           !(
             request.method === 'GET' &&
             /^\/api\/v2\/(?:tree\/children|folders|folders\/[^/?]+\/path)(?:\?.*)?$/.test(
@@ -1146,14 +1188,11 @@ function registerV2Routes(
           )
         )
           await tree.prepare?.(request.auth.ownerId);
+        if (request.syncStartedAt !== undefined) request.syncHandlerAt = performance.now();
       });
 
       api.get('/status', async (request) => ({
-        serverVersion: '2.0.0',
-        schemaVersion: 2,
-        supportedApiVersions: [2],
-        supportedSyncProtocols: [2],
-        minClientVersion: '2.0.0',
+        ...compatibility,
         sync: await tree.status(request.auth!.ownerId),
       }));
       api.get(
@@ -1831,9 +1870,12 @@ function registerV2Routes(
       );
 
       api.get('/sync/capabilities', async () => ({
+        ...compatibility,
         protocolVersion: 2,
         pagedSnapshot: true,
         pageSize: 200,
+        preview: true,
+        directoryPaging: true,
       }));
       api.get('/sync/preview', async (request) => {
         const query = z

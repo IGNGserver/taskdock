@@ -1,7 +1,7 @@
 import type { V2Mutation } from '@devtodo/contracts';
 import { DomainError } from '@devtodo/domain';
 import type { CacheStore } from './cache.js';
-import { OWNER_SNAPSHOT_QUERY } from './sql-statements.js';
+import { OWNER_REVISION, OWNER_SNAPSHOT_QUERY, V2_FLOOR } from './sql-statements.js';
 import type { SqlStore } from './sql-store.js';
 import { v2SqlDto } from './v2-sql-dto.js';
 import {
@@ -45,7 +45,7 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
     const current = await this.sql.v2Query(
       `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND disabled_at IS NULL) AS owner_ok,
               (SELECT next_task_number FROM users WHERE id = $1 AND disabled_at IS NULL) AS next_task_number,
-              (SELECT COALESCE(MAX(seq), 0)::text FROM sync_changes WHERE owner_id = $1) AS \`cursor\``,
+              ${OWNER_REVISION}::text AS \`cursor\``,
       [ownerId],
     );
     const currentRow = current.rows[0];
@@ -127,7 +127,7 @@ export class SqlTreeStore extends MemoryTreeStore implements V2TreeStore {
     const result = await this.sql.v2Query(
       `SELECT seq::text, protocol_version, entity_type, operation, snapshot
        FROM sync_changes
-       WHERE owner_id = $1 AND seq > $2
+       WHERE owner_id = $1 AND seq > $2 AND $2 >= ${V2_FLOOR}
        ORDER BY seq
        LIMIT 201`,
       [ownerId, previousCursor],

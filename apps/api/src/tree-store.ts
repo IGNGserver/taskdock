@@ -1912,8 +1912,16 @@ export class MemoryTreeStore implements V2TreeStore {
     if (!/^\d+$/.test(cursor)) throw new DomainError('VALIDATION_FAILED', 'cursor 无效');
     const requested = BigInt(cursor);
     const first = this.changes[0];
+    if (requested > this.cursor)
+      throw new DomainError('SYNC_CURSOR_EXPIRED', '本地游标领先于中枢，请核对中枢及其恢复记录', {
+        scope: 'sync',
+        reason: 'cursor_ahead',
+      });
     if (first && requested < first.seq - 1n)
-      throw new DomainError('SYNC_CURSOR_EXPIRED', '同步游标已超过保留窗口');
+      throw new DomainError('SYNC_CURSOR_EXPIRED', '同步游标已超过保留窗口', {
+        scope: 'sync',
+        reason: 'history_expired',
+      });
     const selected = this.changes
       .filter((change) => change.ownerId === ownerId && change.seq > requested)
       .slice(0, Math.min(limit, 500));

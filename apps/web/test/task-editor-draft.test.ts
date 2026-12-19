@@ -57,6 +57,13 @@ describe('retained editor drafts', () => {
     expect(draft.status).toBe('DONE');
     expect(draft.steps.step!.noteMarkdown).toBe('新的备注');
     expect(draft.record.task.version).toBe(2);
+    expect([...draft.review.keys()]).toEqual(['title', 'note', 'step:step']);
+    mergeTaskEditorDraft(draft, draft.record);
+    expect(draft.review.get('note')).toBe('服务器备注');
+    draft.note = '服务器备注';
+    mergeTaskEditorDraft(draft, draft.record);
+    expect(draft.review.has('note')).toBe(false);
+    expect(draft.review.has('title')).toBe(true);
   });
   it('does not regress versions when a delayed read arrives after saving', () => {
     const stale = detail();

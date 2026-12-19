@@ -12,7 +12,7 @@ import {
 import { DomainError } from '@devtodo/domain';
 import { SqlTreeStore } from './sql-tree-store.js';
 import type { V2TreeStore } from './tree-store.js';
-import { directoryChildrenQuery, FOLDER_PATH_QUERY } from './sql-statements.js';
+import { directoryChildrenQuery, FOLDER_PATH_QUERY, OWNER_REVISION } from './sql-statements.js';
 import { v2SqlDto as dto } from './v2-sql-dto.js';
 
 function directoryDto(row: Record<string, unknown>, kind: 'FOLDER' | 'TASK') {
@@ -57,10 +57,7 @@ export class DirectoryReads {
       const pg = this.tree.sql;
       return await pg.v2ReadSnapshot(async () => {
         // Include legacy writes in invalidation, since they can edit tree rows.
-        const version = await pg.v2Query(
-          'SELECT COALESCE(MAX(seq), 0)::text AS revision FROM sync_changes WHERE owner_id=$1',
-          [owner],
-        );
+        const version = await pg.v2Query(`SELECT ${OWNER_REVISION}::text AS revision`, [owner]);
         const scope = { owner, parent, revision: String(version.rows[0]?.revision ?? '0') };
         const after = decodeDirectoryCursor(token, scope);
         const values: unknown[] = parent ? [owner, parent] : [owner];

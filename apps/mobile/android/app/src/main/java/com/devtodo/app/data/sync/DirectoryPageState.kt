@@ -9,16 +9,23 @@ data class DirectoryPageState(
     val taskIds: Set<String> = emptySet(),
     val folderIds: Set<String> = emptySet(),
     val aggregates: Map<String, FolderAggregateDto> = emptyMap(),
+    // Keep the previous window visible until its replacement reaches the last page.
+    val currentTaskIds: Set<String> = emptySet(),
+    val currentFolderIds: Set<String> = emptySet(),
     val nextCursor: String? = null,
     val retainedTaskIds: Set<String> = emptySet(),
     val retainedFolderIds: Set<String> = emptySet(),
 ) {
     internal fun merge(page: DirectoryPageDto, append: Boolean): DirectoryPageState {
         val previous = if (append) this else DirectoryPageState()
+        val receivedTasks = previous.currentTaskIds + page.items.mapNotNull { it.task?.id }
+        val receivedFolders = previous.currentFolderIds + page.items.mapNotNull { it.folder?.id }
         return DirectoryPageState(
             initialized = true,
-            taskIds = previous.taskIds + retainedTaskIds + page.items.mapNotNull { it.task?.id },
-            folderIds = previous.folderIds + retainedFolderIds + page.items.mapNotNull { it.folder?.id },
+            currentTaskIds = receivedTasks,
+            currentFolderIds = receivedFolders,
+            taskIds = receivedTasks + retainedTaskIds + (if (page.nextCursor != null) taskIds else emptySet()),
+            folderIds = receivedFolders + retainedFolderIds + (if (page.nextCursor != null) folderIds else emptySet()),
             aggregates = previous.aggregates + page.items.mapNotNull { item ->
                 item.folder?.id?.let { id -> item.aggregate?.let { id to it } }
             }.toMap(),
