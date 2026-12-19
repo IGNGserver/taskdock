@@ -317,30 +317,23 @@ test('route changes enter through a shared transition and logout is explicit', a
  */
 test('a background data refresh keeps calendar task rows mounted', async ({ page }) => {
   await signIn(page);
-  // Capture even a very fast first animation. Visibility and elapsed wall
-  // time do not tell us whether WebKit has delivered its animation events.
-  type CalendarWindow = Window & { __enteredRow?: Element };
-  await page.addInitScript(() => {
-    document.addEventListener(
-      'animationend',
-      (event) => {
-        if (
-          event.animationName === 'm3e-fade-in' &&
-          event.target instanceof Element &&
-          event.target.matches('.task-row')
-        )
-          (window as CalendarWindow).__enteredRow = event.target;
-      },
-      true,
-    );
-  });
   await page.goto('/time/calendar/2026-09-19');
   const row = page.locator('.task-row');
   await expect(row).toBeVisible();
   await expect(row.locator('.task-title')).toHaveText(placementTask.title);
-  await page.waitForFunction(() => {
-    const entered = (window as CalendarWindow).__enteredRow;
-    return entered && entered === document.querySelector('.task-row');
+  // An entrance may be suppressed on a mobile viewport or with reduced
+  // motion. Let the browser apply styles, then wait only for animations
+  // that actually exist on the visible row (including a stagger delay).
+  await row.evaluate(async (element) => {
+    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await frame();
+    await frame();
+    const entrances = element
+      .getAnimations()
+      .filter(
+        (animation) => 'animationName' in animation && animation.animationName === 'm3e-fade-in',
+      );
+    await Promise.allSettled(entrances.map((animation) => animation.finished));
   });
 
   // Keep both identities stable but require the refreshed value to render.
@@ -352,7 +345,7 @@ test('a background data refresh keeps calendar task rows mounted', async ({ page
   );
   const response = page.waitForResponse((res) => new URL(res.url()).pathname === path);
   const observation = await page.evaluateHandle(() => {
-    const original = (window as CalendarWindow).__enteredRow;
+    const original = document.querySelector('.task-row');
     let fades = 0;
     document.addEventListener(
       'animationstart',
@@ -374,7 +367,7 @@ test('a background data refresh keeps calendar task rows mounted', async ({ page
   const result = await observation.evaluate(async (read) => {
     // Flush styles and include a replay still in its stagger delay at commit.
     const current = document.querySelector('.task-row')!;
-    await Promise.all(current.getAnimations().map((animation) => animation.finished));
+    await Promise.allSettled(current.getAnimations().map((animation) => animation.finished));
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     return read();
   });
