@@ -46,8 +46,7 @@ export function selectLatestRelease(releases) {
           ? expectedNames
               .map((name) =>
                 release.assets.find(
-                  (asset) =>
-                    asset?.name === name && asset.state === 'uploaded' && asset.size > 0,
+                  (asset) => asset?.name === name && asset.state === 'uploaded' && asset.size > 0,
                 ),
               )
               .find(Boolean) || null
