@@ -7,32 +7,44 @@ final class TaskDockUITests: XCTestCase {
         app.launchArguments = ["--ui-testing", "-AppleLanguages", "(\(language))", "-AppleLocale", "en_US"]
         if reset { app.launchArguments.append("--ui-testing-reset") }
         app.launch()
-        XCTAssertTrue(app.buttons.matching(identifier: "capture").firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["capture"].waitForExistence(timeout: 15), "The collection toolbar must be visible")
         return app
     }
 
     @MainActor
     func testOfflineCapturePersistsAfterRelaunch() {
         let app = launch()
-        app.buttons.matching(identifier: "capture").firstMatch.tap()
+        app.buttons["capture"].tap()
         let title = app.textFields["capture-title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["capture-add"].isEnabled)
         title.tap()
-        title.typeText("Offline acceptance task")
+        let task = "Offline acceptance task"
+        title.typeText(task)
+        XCTAssertEqual(title.value as? String, task)
         XCTAssertTrue(app.buttons["capture-add"].isEnabled)
         app.buttons["capture-add"].tap()
-        let complete = app.buttons["Complete Offline acceptance task"]
-        XCTAssertTrue(complete.waitForExistence(timeout: 10))
+        XCTAssertTrue(title.waitForNonExistence(timeout: 10), "Capture must dismiss after saving")
+        assertCaptured(task, in: app)
         app.terminate()
-        let reopened = launch(reset: false)
-        XCTAssertTrue(reopened.buttons["Complete Offline acceptance task"].waitForExistence(timeout: 10))
+        assertCaptured(task, in: launch(reset: false))
+    }
+
+    @MainActor
+    private func assertCaptured(_ title: String, in app: XCUIApplication) {
+        let controls = app.buttons.matching(identifier: "task-completion")
+        guard controls.firstMatch.waitForExistence(timeout: 10) else {
+            XCTFail("Missing task in the offline workspace. " + app.debugDescription)
+            return
+        }
+        XCTAssertEqual(controls.count, 1)
+        XCTAssertEqual(controls.firstMatch.label, "Complete \(title)")
     }
 
     @MainActor
     func testLocalizedCaptureAndCancel() {
         let app = launch(language: "zh-Hans")
-        let primary = app.buttons.matching(identifier: "capture").firstMatch
+        let primary = app.buttons["capture"]
         XCTAssertEqual(primary.label, "新建任务")
         primary.tap()
         XCTAssertTrue(app.buttons["取消"].waitForExistence(timeout: 5))

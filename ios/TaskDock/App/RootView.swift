@@ -38,6 +38,8 @@ private struct WorkspaceScene: View {
     @Environment(\.horizontalSizeClass) private var width
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.scenePhase) private var phase
+    // Leave room for the sources, task list and editor before adding a third column.
+    @ScaledMetric(relativeTo: .body) private var threeColumnMinimum: CGFloat = 240 + 320 + 400
     @SceneStorage("route") private var savedRoute = ""
     @SceneStorage("sceneID") private var sceneID = ""
     @State private var desk = Workbench()
@@ -47,7 +49,13 @@ private struct WorkspaceScene: View {
         Group {
             if desk.ready {
                 if supportsWindows || width == .regular {
-                    split
+                    GeometryReader { window in
+                        if width == .regular && !textSize.isAccessibilitySize && window.size.width >= threeColumnMinimum {
+                            split
+                        } else {
+                            narrowSplit
+                        }
+                    }
                 } else {
                     tabs
                 }
@@ -108,30 +116,60 @@ private struct WorkspaceScene: View {
         @Bindable var desk = desk
         return TabView(selection: $desk.route.tab) {
             ForEach(WorkbenchTab.allCases) { tab in
-                NavigationStack(path: Binding(get: { desk.route[tab] }, set: { desk.route[tab] = $0 })) {
-                    CollectionView(source: tab.root)
-                        .navigationDestination(for: Destination.self) { destination in
-                            if case .task(let id) = destination {
-                                TaskDetail(id: id).id(id)
-                            } else {
-                                CollectionView(source: destination)
-                            }
-                        }
-                }
-                .tabItem { Label(tab.root.label, systemImage: tab.root.icon) }
-                .tag(tab)
+                collectionStack(tab)
+                    .tabItem { Label(tab.root.label, systemImage: tab.root.icon) }
+                    .tag(tab)
             }
         }
+    }
+
+    private func collectionStack(_ tab: WorkbenchTab) -> some View {
+        NavigationStack(path: Binding(get: { desk.route[tab] }, set: { path in
+            guard path != desk.route[tab] else { return }
+            desk.route[tab] = path
+            if desk.route.tab == tab { desk.route.inspector = false }
+        })) {
+            CollectionView(source: tab.root)
+                .navigationDestination(for: Destination.self) { destination in
+                    if case .task(let id) = destination {
+                        TaskDetail(id: id).id(id)
+                    } else {
+                        CollectionView(source: destination)
+                    }
+                }
+        }
+    }
+
+    private var sources: some View {
+        List { Sources(sidebar: true) }
+            .navigationTitle("TaskDock")
+            .listStyle(.sidebar)
+            .toolbar { ToolbarItem { AccountMenu() } }
+    }
+
+    // A three-column split can hide the middle list behind an empty detail
+    // pane. Keep the collection at the root of the visible stack instead.
+    private var narrowSplit: some View {
+        @Bindable var desk = desk
+        let tab = desk.route.tab
+        let column = Binding<NavigationSplitViewColumn>(
+            get: { desk.column == .sidebar ? .sidebar : .detail },
+            set: { desk.column = $0 == .sidebar ? .sidebar : (desk.route.taskID == nil ? .content : .detail) }
+        )
+        return NavigationSplitView(columnVisibility: $desk.visibility, preferredCompactColumn: column) {
+            sources
+        } detail: {
+            collectionStack(tab)
+                .id(tab)
+        }
+        .navigationSplitViewStyle(.balanced)
     }
 
     private var split: some View {
         @Bindable var desk = desk
         let tab = desk.route.tab
         return NavigationSplitView(columnVisibility: $desk.visibility, preferredCompactColumn: $desk.column) {
-            List { Sources(sidebar: true) }
-                .navigationTitle("TaskDock")
-                .listStyle(.sidebar)
-                .toolbar { ToolbarItem { AccountMenu() } }
+            sources
         } content: {
             NavigationStack(path: Binding(get: { desk.route.collectionPath }, set: { path in
                 guard desk.route.tab == tab, path != desk.route.collectionPath else { return }
@@ -150,17 +188,12 @@ private struct WorkspaceScene: View {
                     ContentUnavailableView {
                         Label("Choose a task", systemImage: "checklist")
                     } actions: {
-                        NewTaskButton()
+                        NewTaskButton(identifier: "capture-empty-detail")
                     }
                 }
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .onChange(of: desk.column) { old, column in
-            if old == .detail, column == .content, width == .compact {
-                desk.route.deselectTask()
-            }
-        }
     }
 }
 
@@ -194,12 +227,13 @@ struct TaskDockCommands: Commands {
 }
 
 struct NewTaskButton: View {
+    var identifier = "capture"
     @Environment(Workbench.self) private var desk
     @Environment(AppModel.self) private var model
 
     var body: some View {
         Button("New Task", systemImage: "plus") { desk.capture(model.workspace) }
-            .accessibilityIdentifier("capture")
+            .accessibilityIdentifier(identifier)
     }
 }
 
