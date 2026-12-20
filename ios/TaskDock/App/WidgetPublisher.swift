@@ -7,6 +7,12 @@ import WidgetKit
 /// new named file is protected on disk, then replace it with one atomic write.
 @MainActor
 enum WidgetPublisher {
+    static var isTesting: Bool {
+        NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
+    }
+
     static func publish(_ value: WidgetSnapshot?, to root: URL? = WidgetSnapshot.directory) throws {
         guard let root else { return }
         let files = FileManager.default
@@ -35,10 +41,12 @@ enum WidgetPublisher {
             try files.removeItem(at: file)
         }
         #if canImport(WidgetKit)
-        if value == nil { WidgetCenter.shared.reloadAllTimelines() }
-        else {
-            WidgetCenter.shared.reloadTimelines(ofKind: "TaskDockList")
-            WidgetCenter.shared.reloadTimelines(ofKind: "TaskDockGlance")
+        if !isTesting {
+            if value == nil { WidgetCenter.shared.reloadAllTimelines() }
+            else {
+                WidgetCenter.shared.reloadTimelines(ofKind: "TaskDockList")
+                WidgetCenter.shared.reloadTimelines(ofKind: "TaskDockGlance")
+            }
         }
         #endif
     }

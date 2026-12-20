@@ -76,7 +76,7 @@ final class HubTransport: Sendable {
         config.urlCredentialStorage = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForRequest = 30
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }
 

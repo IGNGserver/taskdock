@@ -58,10 +58,19 @@ import Observation
             #endif
             if let client = try HubClient.restore() {
                 try await attach(client)
-            } else {
+            } else if runsSystemServices {
                 try WidgetPublisher.publish(nil)
             }
         } catch { problem = error.localizedDescription }
+    }
+
+    private var runsSystemServices: Bool {
+        if WidgetPublisher.isTesting { return false }
+        #if DEBUG && targetEnvironment(simulator)
+        return !ProcessInfo.processInfo.arguments.contains("--ui-testing")
+        #else
+        return true
+        #endif
     }
 
     private func open(_ id: HubIdentity) throws -> WorkspaceStore {
@@ -219,7 +228,7 @@ import Observation
         let latest = await local.view()
         guard store === local, revision == token else { return }
         workspace = latest
-        if publish {
+        if publish && runsSystemServices {
             if widgetAvailable {
                 do {
                     let snapshot = try await local.snapshot()
