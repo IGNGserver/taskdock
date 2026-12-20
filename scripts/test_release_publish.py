@@ -28,7 +28,9 @@ REPO = 'IGNGserver/taskdock'
 SHA = 'c' * 40
 IMAGE_DIGEST = 'sha256:' + '1' * 64
 APK = b'taskdock-signed-apk-fixture'
+IPA = b'taskdock-unsigned-ipa-fixture'
 ASSET_NAME = 'TaskDock-2.0.0-android.apk'
+IPA_ASSET_NAME = 'TaskDock-2.0.0-ios-unsigned.ipa'
 
 
 class InjectedFailure(RuntimeError):
@@ -180,7 +182,7 @@ class ReleasePublishTest(unittest.TestCase):
         self.github = FakeGitHub(self.events)
         self.registry = FakeRegistry(self.events)
 
-    def publisher(self, *, version='2.0.0', release_type='release', changes='修复中文说明', apk=APK):
+    def publisher(self, *, version='2.0.0', release_type='release', changes='修复中文说明', apk=APK, ipa=IPA):
         return ReleasePublisher(
             github=self.github,
             registry=self.registry,
@@ -190,6 +192,7 @@ class ReleasePublishTest(unittest.TestCase):
             release_type=release_type,
             changes=changes,
             apk_content=apk,
+            ipa_content=ipa,
             image_digest=IMAGE_DIGEST,
         )
 
@@ -207,10 +210,11 @@ class ReleasePublishTest(unittest.TestCase):
         release = next(iter(self.github.releases.values()))
         self.assertFalse(release['draft'])
         self.assertFalse(release['prerelease'])
-        self.assertEqual(len(release['asset_ids']), 1)
-        asset = self.github.assets[release['asset_ids'][0]]
-        self.assertEqual(asset['name'], ASSET_NAME)
-        self.assertEqual(asset['digest'], sha256_bytes(APK))
+        self.assertEqual(len(release['asset_ids']), 2)
+        assets_by_name = {self.github.assets[aid]['name']: self.github.assets[aid] for aid in release['asset_ids']}
+        self.assertEqual(set(assets_by_name), {ASSET_NAME, IPA_ASSET_NAME})
+        self.assertEqual(assets_by_name[ASSET_NAME]['digest'], sha256_bytes(APK))
+        self.assertEqual(assets_by_name[IPA_ASSET_NAME]['digest'], sha256_bytes(IPA))
         # Public image version tags are not created before the APK asset is verified.
         names = [event[0] for event in self.events]
         self.assertLess(names.index('github.upload_asset'), names.index('registry.create_tag'))
@@ -235,7 +239,7 @@ class ReleasePublishTest(unittest.TestCase):
             self.publisher().run()
         self.assertEqual(len(self.github.releases), 1)
         self.assertTrue(next(iter(self.github.releases.values()))['draft'])
-        self.assertEqual(len(self.github.assets), 1)
+        self.assertEqual(len(self.github.assets), 2)
         first_release_id = next(iter(self.github.releases))
         self.events.clear()
         result = self.publisher().run()
@@ -245,7 +249,7 @@ class ReleasePublishTest(unittest.TestCase):
         self.assertEqual(result.version_tags_created, ['2.0.0', 'v2.0.0'])
         self.assertTrue(result.draft_published)
         self.assertEqual(len(self.github.releases), 1)
-        self.assertEqual(len(self.github.assets), 1)
+        self.assertEqual(len(self.github.assets), 2)
         self.assertFalse(next(iter(self.github.releases.values()))['draft'])
         self.assertEqual(self.registry.tags['latest'], IMAGE_DIGEST)
         self.assertEqual(self.github.dispatches, 1)
@@ -281,7 +285,7 @@ class ReleasePublishTest(unittest.TestCase):
         self.assertTrue(result.latest_updated)
         self.assertEqual(self.registry.tags['latest'], IMAGE_DIGEST)
         self.assertEqual(len(self.github.releases), 1)
-        self.assertEqual(len(self.github.assets), 1)
+        self.assertEqual(len(self.github.assets), 2)
         self.assertEqual(self.github.dispatches, 1)
 
     def test_duplicate_complete_run_does_not_mutate_release_or_version_tags(self):
@@ -328,7 +332,7 @@ class ReleasePublishTest(unittest.TestCase):
             'body': 'old body',
             'draft': False,
             'prerelease': False,
-            'asset_ids': [1],
+            'asset_ids': [1, 2],
         }
         self.github.next_release_id = 2
         self.github.assets[1] = {
@@ -338,7 +342,14 @@ class ReleasePublishTest(unittest.TestCase):
             'size': len(APK),
             'digest': 'sha256:' + '8' * 64,
         }
-        self.github.next_asset_id = 2
+        self.github.assets[2] = {
+            'id': 2,
+            'name': IPA_ASSET_NAME,
+            'state': 'uploaded',
+            'size': len(IPA),
+            'digest': sha256_bytes(IPA),
+        }
+        self.github.next_asset_id = 3
         self.github.tags['v2.0.0'] = SHA
         with self.assertRaises(PublishError):
             self.publisher().run()
@@ -370,8 +381,8 @@ class ReleasePublishTest(unittest.TestCase):
         self.assertFalse(result.created_release)
         self.assertTrue(result.uploaded_asset)
         self.assertIn('github.delete_asset', [event[0] for event in self.events])
-        self.assertEqual(len(self.github.assets), 1)
-        self.assertEqual(self.github.assets[2]['state'], 'uploaded')
+        self.assertEqual(len(self.github.assets), 2)
+        self.assertTrue(all(a['state'] == 'uploaded' for a in self.github.assets.values()))
         self.assertFalse(self.github.releases[1]['draft'])
         # The draft body is converged to the expected renderer output.
         self.assertIn('修复中文说明', self.github.releases[1]['body'])
@@ -386,7 +397,7 @@ class ReleasePublishTest(unittest.TestCase):
             'body': 'old body',
             'draft': False,
             'prerelease': False,
-            'asset_ids': [1],
+            'asset_ids': [1, 2],
         }
         self.github.next_release_id = 2
         self.github.assets[1] = {
@@ -396,7 +407,14 @@ class ReleasePublishTest(unittest.TestCase):
             'size': len(APK),
             'digest': sha256_bytes(APK),
         }
-        self.github.next_asset_id = 2
+        self.github.assets[2] = {
+            'id': 2,
+            'name': IPA_ASSET_NAME,
+            'state': 'uploaded',
+            'size': len(IPA),
+            'digest': sha256_bytes(IPA),
+        }
+        self.github.next_asset_id = 3
         self.github.tags['v2.0.0'] = SHA
         result = self.publisher().run()
         self.assertFalse(result.created_release)
@@ -434,6 +452,8 @@ class ReleasePublishTest(unittest.TestCase):
             root = Path(directory)
             apk = root / 'TaskDock-2.0.0-android.apk'
             apk.write_bytes(APK)
+            ipa = root / 'TaskDock-2.0.0-ios-unsigned.ipa'
+            ipa.write_bytes(IPA)
             meta = root / 'image-meta.json'
             meta.write_text(
                 json.dumps({'digest': IMAGE_DIGEST, 'commit': SHA, 'version': '2.0.0'}),
@@ -449,6 +469,7 @@ class ReleasePublishTest(unittest.TestCase):
                 'RELEASE_TYPE': 'release',
                 'RELEASE_CHANGES': '中文说明',
                 'APK_PATH': str(apk),
+                'IPA_PATH': str(ipa),
                 'IMAGE_META_PATH': str(meta),
             }
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
@@ -472,6 +493,29 @@ class ReleasePublishTest(unittest.TestCase):
                 publish_module, 'RegistryClient', return_value=self.registry
             ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(publish_module.main(), 1)
+
+    def test_unexpected_sha256_sidecar_asset_is_rejected(self):
+        self.github.releases[1] = {
+            'id': 1,
+            'tag_name': 'v2.0.0',
+            'target_commitish': SHA,
+            'name': 'TaskDock 2.0.0',
+            'body': 'old draft body',
+            'draft': True,
+            'prerelease': False,
+            'asset_ids': [1],
+        }
+        self.github.next_release_id = 2
+        self.github.assets[1] = {
+            'id': 1,
+            'name': f'{IPA_ASSET_NAME}.sha256',
+            'state': 'uploaded',
+            'size': 64,
+            'digest': None,
+        }
+        self.github.next_asset_id = 2
+        with self.assertRaises(PublishError):
+            self.publisher().run()
 
     def test_registry_image_and_input_validation(self):
         self.assertEqual(
