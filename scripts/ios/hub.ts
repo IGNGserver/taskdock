@@ -34,6 +34,13 @@ async function start(): Promise<void> {
     },
   });
 
+  // A cold simulator can pause longer than the hub's five-second keep-alive
+  // between challenge and login. Avoid reusing a closing socket for a POST.
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (!request.headers.upgrade) reply.header('connection', 'close');
+    return payload;
+  });
+
   // Require one iOS client to complete the native exchange and prove revocation.
   // Successful xcodebuild exit alone doesn't rule out a skipped fixture test.
   const progress = new Map<string, number>();
