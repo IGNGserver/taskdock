@@ -46,7 +46,10 @@ internal data class UpdateCandidate(
 )
 
 internal fun androidAssetName(versionName: String): String =
-    "TaskDock-$versionName-android.apk"
+    "taskdock-android-v$versionName.apk"
+
+internal fun androidAssetNames(versionName: String): List<String> =
+    listOf(androidAssetName(versionName), "TaskDock-$versionName-android.apk")
 
 internal fun parseSha256Digest(digest: String?): String? {
     val value = digest?.trim()?.takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:").orEmpty()
@@ -80,7 +83,8 @@ internal fun selectCandidate(
         val prerelease = release.prerelease || version.isPrerelease
         if (channel == UpdateChannel.STABLE && prerelease) return@mapNotNull null
         val versionName = release.tagName.removePrefix("v").removePrefix("V")
-        val apk = release.assets.firstOrNull { it.name == androidAssetName(versionName) }
+        val apk = androidAssetNames(versionName)
+            .firstNotNullOfOrNull { expected -> release.assets.firstOrNull { it.name == expected } }
             ?: return@mapNotNull null
         if (apk.size !in 1..200L * 1024 * 1024 || apk.state != "uploaded" || parseSha256Digest(apk.digest) == null ||
             !apk.downloadUrl.startsWith("https://github.com/IGNGserver/taskdock/releases/download/${release.tagName}/") ||

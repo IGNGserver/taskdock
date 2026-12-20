@@ -262,12 +262,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          cp apps/mobile/android/app/build/outputs/apk/release/app-release.apk "artifacts/TaskDock-${RELEASE_VERSION}-android.apk"
+          cp apps/mobile/android/app/build/outputs/apk/release/app-release.apk "artifacts/taskdock-android-v${RELEASE_VERSION}.apk"
       - name: 上传 Android APK
         uses: actions/upload-artifact@v4
         with:
           name: taskdock-android
-          path: artifacts/TaskDock-${{ inputs.version }}-android.apk
+          path: artifacts/taskdock-android-v${{ inputs.version }}.apk
           if-no-files-found: error
 
   mobile-ios:
@@ -302,12 +302,12 @@ jobs:
         run: |
           set -euo pipefail
           rm -f dist-ios/*.sha256 dist-ios/*.json
-          test -f "dist-ios/TaskDock-${RELEASE_VERSION}-ios-unsigned.ipa"
+          test -f "dist-ios/taskdock-ios-v${RELEASE_VERSION}.ipa"
       - name: 上传未签名 iOS IPA
         uses: actions/upload-artifact@v4
         with:
-          name: taskdock-ios-unsigned
-          path: dist-ios/TaskDock-${{ inputs.version }}-ios-unsigned.ipa
+          name: taskdock-ios
+          path: dist-ios/taskdock-ios-v${{ inputs.version }}.ipa
           if-no-files-found: error
 
   docker:
@@ -412,7 +412,7 @@ jobs:
       - name: 下载未签名 iOS IPA
         uses: actions/download-artifact@v4
         with:
-          name: taskdock-ios-unsigned
+          name: taskdock-ios
           path: release-assets
           merge-multiple: true
       - name: 下载镜像摘要元数据
@@ -429,8 +429,8 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TYPE: ${{ inputs.release_type }}
           RELEASE_CHANGES: ${{ inputs.changes }}
-          APK_PATH: release-assets/TaskDock-${{ inputs.version }}-android.apk
-          IPA_PATH: release-assets/TaskDock-${{ inputs.version }}-ios-unsigned.ipa
+          APK_PATH: release-assets/taskdock-android-v${{ inputs.version }}.apk
+          IPA_PATH: release-assets/taskdock-ios-v${{ inputs.version }}.ipa
           IMAGE_META_PATH: image-meta/image-meta.json
         run: python3 scripts/release_publish.py
 

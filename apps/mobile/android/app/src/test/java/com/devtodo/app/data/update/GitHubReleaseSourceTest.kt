@@ -72,7 +72,7 @@ class GitHubReleaseSourceTest {
         )
         requireNotNull(candidate)
         assertEquals("2.0.0-rc.55", candidate.versionName)
-        assertEquals("TaskDock-2.0.0-rc.55-android.apk", candidate.apk.name)
+        assertEquals("taskdock-android-v2.0.0-rc.55.apk", candidate.apk.name)
     }
 
     @Test
@@ -206,8 +206,12 @@ class GitHubReleaseSourceTest {
     @Test
     fun assetNameUsesReleaseVersionWithoutTagPrefix() {
         assertEquals(
-            "TaskDock-2.0.0-rc.54-android.apk",
+            "taskdock-android-v2.0.0-rc.54.apk",
             androidAssetName("2.0.0-rc.54"),
+        )
+        assertEquals(
+            listOf("taskdock-android-v2.0.0-rc.54.apk", "TaskDock-2.0.0-rc.54-android.apk"),
+            androidAssetNames("2.0.0-rc.54"),
         )
     }
 }

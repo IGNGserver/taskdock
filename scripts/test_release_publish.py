@@ -29,8 +29,8 @@ SHA = 'c' * 40
 IMAGE_DIGEST = 'sha256:' + '1' * 64
 APK = b'taskdock-signed-apk-fixture'
 IPA = b'taskdock-unsigned-ipa-fixture'
-ASSET_NAME = 'TaskDock-2.0.0-android.apk'
-IPA_ASSET_NAME = 'TaskDock-2.0.0-ios-unsigned.ipa'
+ASSET_NAME = 'taskdock-android-v2.0.0.apk'
+IPA_ASSET_NAME = 'taskdock-ios-v2.0.0.ipa'
 
 
 class InjectedFailure(RuntimeError):
@@ -450,9 +450,9 @@ class ReleasePublishTest(unittest.TestCase):
     def test_publish_main_wires_verified_files_and_clients(self):
         with tempfile.TemporaryDirectory(prefix='taskdock-publish-') as directory:
             root = Path(directory)
-            apk = root / 'TaskDock-2.0.0-android.apk'
+            apk = root / 'taskdock-android-v2.0.0.apk'
             apk.write_bytes(APK)
-            ipa = root / 'TaskDock-2.0.0-ios-unsigned.ipa'
+            ipa = root / 'taskdock-ios-v2.0.0.ipa'
             ipa.write_bytes(IPA)
             meta = root / 'image-meta.json'
             meta.write_text(

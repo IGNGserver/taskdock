@@ -378,8 +378,8 @@ class ReleasePublisher:
         self.ipa_content = ipa_content
         self.image_digest = image_digest
         self.tag = release_tag(version)
-        self.asset_name = f'TaskDock-{version}-android.apk'
-        self.ipa_asset_name = f'TaskDock-{version}-ios-unsigned.ipa'
+        self.asset_name = f'taskdock-android-v{version}.apk'
+        self.ipa_asset_name = f'taskdock-ios-v{version}.ipa'
         self.expected_assets: dict[str, tuple[bytes, int, str]] = {
             self.asset_name: (apk_content, len(apk_content), sha256_bytes(apk_content)),
             self.ipa_asset_name: (ipa_content, len(ipa_content), sha256_bytes(ipa_content)),
@@ -654,12 +654,12 @@ def main() -> int:
         if not apk_path or not ipa_path or not image_meta_path:
             raise PublishError('APK_PATH, IPA_PATH and IMAGE_META_PATH are required')
         expected_apk = Path(apk_path)
-        if expected_apk.name != f'TaskDock-{version}-android.apk':
+        if expected_apk.name != f'taskdock-android-v{version}.apk':
             raise PublishError(
                 f'APK filename {expected_apk.name!r} does not match release version {version}'
             )
         expected_ipa = Path(ipa_path)
-        if expected_ipa.name != f'TaskDock-{version}-ios-unsigned.ipa':
+        if expected_ipa.name != f'taskdock-ios-v{version}.ipa':
             raise PublishError(
                 f'IPA filename {expected_ipa.name!r} does not match release version {version}'
             )

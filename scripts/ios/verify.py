@@ -80,7 +80,7 @@ def verify_archive(ipa):
     version_file = (CONFIG / "Version.xcconfig").read_text()
     settings = dict(line.split(" = ", 1) for line in version_file.splitlines())
     version = settings["TASKDOCK_VERSION"]
-    require(ipa.name == f"TaskDock-{version}-ios-unsigned.ipa", "Incorrect IPA name")
+    require(ipa.name == f"taskdock-ios-v{version}.ipa", "Incorrect IPA name")
     host = "Payload/TaskDock.app/"
     widget = host + "PlugIns/TaskDockWidgets.appex/"
     with zipfile.ZipFile(ipa) as archive:

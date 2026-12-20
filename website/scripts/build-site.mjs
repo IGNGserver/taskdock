@@ -31,9 +31,9 @@ const isoDate = publishedAt.slice(0, 10);
 const [year, month, day] = isoDate.split('-');
 const zhDate = `${year}年${Number(month)}月${Number(day)}日`;
 const channel = prerelease ? '预览版' : '正式版';
-const expectedApk = `TaskDock-${version}-android.apk`;
-if (apk.name !== expectedApk)
-  throw new Error(`Unexpected APK asset ${apk.name}; expected ${expectedApk}`);
+const expectedApks = [`taskdock-android-v${version}.apk`, `TaskDock-${version}-android.apk`];
+if (!expectedApks.includes(apk.name))
+  throw new Error(`Unexpected APK asset ${apk.name}; expected ${expectedApks.join(' or ')}`);
 
 await rm(outRoot, { recursive: true, force: true });
 await cp(siteRoot, outRoot, { recursive: true });

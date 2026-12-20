@@ -316,8 +316,8 @@ def release_body(changes: str, version: str) -> str:
         f'ghcr.io/igngserver/taskdock:{version}\n'
         '```\n'
         '\n## 本次附件\n\n'
-        '- 已签名 Android APK\n'
-        '- 未签名 iOS IPA\n'
+        f'- 已签名 Android APK（`taskdock-android-v{version}.apk`）\n'
+        f'- 未签名 iOS IPA（`taskdock-ios-v{version}.ipa`）\n'
         '- GitHub 自动提供的 Source code (zip) 和 Source code (tar.gz)\n'
     )
 
