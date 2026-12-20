@@ -181,6 +181,7 @@ export function TreePage() {
   const [pathError, setPathError] = useState('');
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [moreBusy, setMoreBusy] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [moreError, setMoreError] = useState('');
   const [cursorExpired, setCursorExpired] = useState(false);
   const [cachedPage, setCachedPage] = useState(false);
@@ -238,8 +239,9 @@ export function TreePage() {
       readController.current?.abort();
       const controller = new AbortController();
       readController.current = controller;
-      moreLock.current = false;
+      moreLock.current = true;
       setMoreBusy(false);
+      setReloading(true);
       setMoreError('');
       setPathError('');
       setCursorExpired(false);
@@ -365,7 +367,11 @@ export function TreePage() {
         if (sequence === loadSequence.current)
           setLoadError(cause instanceof Error ? cause.message : '目录加载失败');
       } finally {
-        if (sequence === loadSequence.current) setLoading(false);
+        if (sequence === loadSequence.current) {
+          moreLock.current = false;
+          setReloading(false);
+          setLoading(false);
+        }
       }
     },
     [folderId],
@@ -1315,7 +1321,7 @@ export function TreePage() {
           <span role="status">已加载 {items.length} 项，筛选和全选仅作用于已加载项。</span>
           <Button
             variant="tonal"
-            disabled={moreBusy || cursorExpired}
+            disabled={moreBusy || reloading || cursorExpired}
             onClick={() => void loadMore()}
           >
             {moreBusy ? '加载中…' : '加载更多'}

@@ -51,6 +51,10 @@ private struct WorkspaceScene: View {
                 } else {
                     tabs
                 }
+            } else {
+                // Modifiers on Group apply to its members, so keep a member mounted
+                // for onAppear to initialize the workbench.
+                Color.clear
             }
         }
         .sheet(item: $desk.panel) { panel in

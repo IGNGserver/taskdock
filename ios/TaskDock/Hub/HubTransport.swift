@@ -94,6 +94,25 @@ final class HubTransport: Sendable {
         _ path: String, method: String = "GET", query: [String: String] = [:],
         body: Data? = nil, access: String? = nil, mutationID: String? = nil
     ) async throws -> JSON {
+        let retries = method == "GET" || method == "HEAD" ? 1 : 0
+        var attempt = 0
+        while true {
+            do {
+                return try await sendOnce(
+                    path, method: method, query: query, body: body, access: access, mutationID: mutationID
+                )
+            } catch let error as HubError where attempt < retries && error.isTransient {
+                // A cold simulator can drop the first loopback request. Retry a
+                // safe read once; mutations must keep their replay guarantees.
+                attempt += 1
+            }
+        }
+    }
+
+    private func sendOnce(
+        _ path: String, method: String, query: [String: String],
+        body: Data?, access: String?, mutationID: String?
+    ) async throws -> JSON {
         var message = request(try endpoint.url(path, query: query))
         message.httpMethod = method
         message.setValue("application/json", forHTTPHeaderField: "Accept")
