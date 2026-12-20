@@ -24,6 +24,9 @@ async function start(): Promise<void> {
       appVersion: '2.1.0',
       databaseUrl: undefined,
       devMemoryStore: true,
+      // The default 10s socket timeout can cut off the first login while
+      // CoreSimulator is starting. Let URLSession's 30s request limit fire first.
+      httpConnectionTimeoutMs: 60_000,
       bootstrapToken: secret(),
       accessTokenSecret: secret(),
       refreshTokenPepper: secret(),
@@ -32,13 +35,6 @@ async function start(): Promise<void> {
       mcpEnabled: false,
       webRoot: '',
     },
-  });
-
-  // A cold simulator can pause longer than the hub's five-second keep-alive
-  // between challenge and login. Avoid reusing a closing socket for a POST.
-  app.addHook('onSend', async (request, reply, payload) => {
-    if (!request.headers.upgrade) reply.header('connection', 'close');
-    return payload;
   });
 
   // Require one iOS client to complete the native exchange and prove revocation.

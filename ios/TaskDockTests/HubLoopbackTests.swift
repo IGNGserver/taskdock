@@ -24,9 +24,20 @@ struct HubFixture: Decodable, Sendable {
     }
 
     func login(_ vault: MemoryHubVault = MemoryHubVault()) async throws -> HubClient {
-        try await HubClient.login(
-            origin: url, username: username, password: password, vault: vault, allowLoopback: true
-        )
+        func start() async throws -> HubClient {
+            try await HubClient.login(
+                origin: url, username: username, password: password, vault: vault, allowLoopback: true
+            )
+        }
+        do {
+            return try await start()
+        } catch let error as HubError where error.code == "NETWORK" || error.code == "TIMEOUT" {
+            // Only restart disposable fixture setup, with a fresh challenge and
+            // client ID. Never replay a POST or replace a committed session.
+            guard vault.load() == nil, error.status == nil else { throw error }
+            try await Task.sleep(for: .seconds(1))
+            return try await start()
+        }
     }
 }
 
