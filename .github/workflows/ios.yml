@@ -1,0 +1,61 @@
+name: iOS
+
+on:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'scripts/ios/**'
+      - 'assets/branding/taskdock-icon.png'
+      - '.github/workflows/ios.yml'
+      - 'apps/api/**'
+      - 'packages/**'
+      - 'infra/**'
+      - 'package.json'
+      - 'tsconfig*.json'
+      - 'pnpm-workspace.yaml'
+      - 'pnpm-lock.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskdock-ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iOS 27 tests and unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require Xcode 27, SDK 27 and both simulators
+        run: python3 scripts/ios/simulator.py --preflight
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Generate app icon and verify project
+        run: |
+          node scripts/ios/prepare-version.mjs
+          python3 scripts/ios/verify.py
+          plutil -lint -- ios/TaskDock.xcodeproj/project.pbxproj ios/Config/*.{plist,entitlements,xcprivacy}
+          find ios/TaskDock ios/TaskDockShared -name '*.strings' -exec plutil -lint -- {} +
+      - name: Build disposable hub dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter '@devtodo/api^...' build
+      - name: Run unit and UI tests on iPhone and iPad
+        run: python3 scripts/ios/simulator.py
+      - name: Archive and inspect generic iOS Release
+        run: bash scripts/ios/build-ios.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: taskdock-ios-unsigned
+          path: dist-ios/TaskDock-*-ios-unsigned.ipa*
+          retention-days: 7
+          if-no-files-found: error

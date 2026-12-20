@@ -271,10 +271,9 @@ async function workspace(page: Page) {
     }
     if (path.endsWith('/note') && method === 'PATCH' && item) {
       const body = request.postDataJSON() as { contentMarkdown: string; baseVersion: number };
-      if (state.rejectNote) {
-        state.rejectNote = false;
-        return rejected(route, '备注暂时无法保存');
-      }
+      // The debounce can fire before the dialog closes. Both saves must see
+      // the same failure until the test explicitly restores the endpoint.
+      if (state.rejectNote) return rejected(route, '备注暂时无法保存');
       const note = notes.get(item.id)!;
       if (note.version !== body.baseVersion) return rejected(route, '备注版本已变化');
       note.contentMarkdown = body.contentMarkdown;
@@ -470,6 +469,7 @@ test('failed note saves keep the draft in the compact field for retry', async ({
   await expect(page.getByRole('textbox', { name: '任务备注', exact: true })).toHaveValue(
     '不会丢失的备注',
   );
+  state.rejectNote = false;
   await page.getByRole('button', { name: '重试保存', exact: true }).click();
   await expect.poll(() => notes.get(tasks[0]!.id)!.contentMarkdown).toBe('不会丢失的备注');
 });
@@ -484,6 +484,7 @@ test('note retry inside expanded editor uses the latest draft', async ({ page })
   await editor.fill('第一次内容');
   await expect(dialog.getByRole('alert')).toContainText('备注暂时无法保存');
   await editor.fill('修改后的当前内容');
+  state.rejectNote = false;
   await dialog.getByRole('button', { name: '重试', exact: true }).click();
   await expect.poll(() => notes.get(tasks[0]!.id)!.contentMarkdown).toBe('修改后的当前内容');
 });

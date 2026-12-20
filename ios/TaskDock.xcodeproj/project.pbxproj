@@ -1,0 +1,476 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		9C3EADA948DA9796962B30ED /* TaskDock privacy */ = {
+			isa = PBXBuildFile;
+			fileRef = 26B2A637F7DC4079D5AB78A5;
+		};
+		30962938EE8DB2DAA2CCB537 /* Embedded widget */ = {
+			isa = PBXBuildFile;
+			fileRef = F2B2619832F55E8EB0B8C62F;
+			settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+		};
+		6BE52CCCA83728C1230AE665 /* TaskDockWidgets privacy */ = {
+			isa = PBXBuildFile;
+			fileRef = 26B2A637F7DC4079D5AB78A5;
+		};
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		395C48A899097B6FA064EC1B /* TaskDock proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F6F4DA8D93E88A08220E03B7;
+			proxyType = 1;
+			remoteGlobalIDString = AAF6422D83A015DBF202257D;
+			remoteInfo = TaskDockWidgets;
+		};
+		AB47B4B769AE6C6EAD8971FD /* TaskDockTests proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F6F4DA8D93E88A08220E03B7;
+			proxyType = 1;
+			remoteGlobalIDString = 874E7FD7A39CF1D6319F589D;
+			remoteInfo = TaskDock;
+		};
+		B0E3243505CD20F92362763B /* TaskDockUITests proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F6F4DA8D93E88A08220E03B7;
+			proxyType = 1;
+			remoteGlobalIDString = 874E7FD7A39CF1D6319F589D;
+			remoteInfo = TaskDock;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		BE489A7AE058B482CE15F25D /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (30962938EE8DB2DAA2CCB537, );
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		26B2A637F7DC4079D5AB78A5 /* PrivacyInfo.xcprivacy */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xml;
+			path = PrivacyInfo.xcprivacy;
+			sourceTree = "<group>";
+		};
+		3BC782779253E851D0E22CC5 /* Project.xcconfig */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Project.xcconfig;
+			sourceTree = "<group>";
+		};
+		11D986456EB8BE3E000D6ED1 /* TaskDock-Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = TaskDock-Info.plist;
+			sourceTree = "<group>";
+		};
+		1EDF07A47E41BE8D4D8BF1CA /* TaskDock.entitlements */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = TaskDock.entitlements;
+			sourceTree = "<group>";
+		};
+		BB650AB7C47247BFC11B39EB /* TaskDock.xcconfig */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = TaskDock.xcconfig;
+			sourceTree = "<group>";
+		};
+		A5D0D3E75F1B8C38277ABB56 /* TaskDockTests-Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = TaskDockTests-Info.plist;
+			sourceTree = "<group>";
+		};
+		7E49F0243B732114DAEB2C09 /* TaskDockWidgets-Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = TaskDockWidgets-Info.plist;
+			sourceTree = "<group>";
+		};
+		4A57A2A18CF14FA56CA96EF8 /* TaskDockWidgets.entitlements */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = TaskDockWidgets.entitlements;
+			sourceTree = "<group>";
+		};
+		C4246A15E795414BD6FE143D /* TaskDockWidgets.xcconfig */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = TaskDockWidgets.xcconfig;
+			sourceTree = "<group>";
+		};
+		418F54CAA55FC5E7BF37AA01 /* TaskDock product */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			path = TaskDock.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		F2B2619832F55E8EB0B8C62F /* TaskDockWidgets product */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.appex;
+			path = TaskDockWidgets.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		EB7D6CCAF0B8C6494D0FBEAC /* TaskDockTests product */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			path = TaskDockTests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		AB38A62D91BB497DAF9B45A5 /* TaskDockUITests product */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			path = TaskDockUITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		1264E98BD576523D0106416A /* TaskDock group */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TaskDock;
+			sourceTree = "<group>";
+		};
+		B80504B7CA360229697AF523 /* TaskDockWidgets group */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TaskDockWidgets;
+			sourceTree = "<group>";
+		};
+		CBAD17DEF34464766D64F5CB /* TaskDockTests group */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TaskDockTests;
+			sourceTree = "<group>";
+		};
+		AC407790913B720EA552C04B /* TaskDockUITests group */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TaskDockUITests;
+			sourceTree = "<group>";
+		};
+		7A177BEA954712067AB98B83 /* TaskDockShared group */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TaskDockShared;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		06FC2911F1772C339A2317C6 /* TaskDock Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E2B2647009440713EA323779 /* TaskDockWidgets Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6F51E0AA9A83278F5D9084C9 /* TaskDockTests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		72905A40A3F9CA05CF2830F3 /* TaskDockUITests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		8851142DA56FD885CE668A16 /* Config */ = {
+			isa = PBXGroup;
+			children = (26B2A637F7DC4079D5AB78A5, 3BC782779253E851D0E22CC5, 11D986456EB8BE3E000D6ED1, 1EDF07A47E41BE8D4D8BF1CA, BB650AB7C47247BFC11B39EB, A5D0D3E75F1B8C38277ABB56, 7E49F0243B732114DAEB2C09, 4A57A2A18CF14FA56CA96EF8, C4246A15E795414BD6FE143D, );
+			path = Config;
+			sourceTree = "<group>";
+		};
+		FE0A091FDBFB3E9C31B7A1BD /* Products */ = {
+			isa = PBXGroup;
+			children = (418F54CAA55FC5E7BF37AA01, F2B2619832F55E8EB0B8C62F, EB7D6CCAF0B8C6494D0FBEAC, AB38A62D91BB497DAF9B45A5, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+		62BCE9422FF2D14F69AB80A1 /* Main */ = {
+			isa = PBXGroup;
+			children = (1264E98BD576523D0106416A, B80504B7CA360229697AF523, CBAD17DEF34464766D64F5CB, AC407790913B720EA552C04B, 7A177BEA954712067AB98B83, 8851142DA56FD885CE668A16, FE0A091FDBFB3E9C31B7A1BD, );
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		874E7FD7A39CF1D6319F589D /* TaskDock */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 998C87FAA7A5450AED54646F;
+			buildPhases = (E566DE2A297E60E1F46063B9, 06FC2911F1772C339A2317C6, 11BE046B9DC8E5562F4C167E, BE489A7AE058B482CE15F25D, );
+			buildRules = ();
+			dependencies = (A3770F94C14609765A9E0B40, );
+			fileSystemSynchronizedGroups = (1264E98BD576523D0106416A, 7A177BEA954712067AB98B83, );
+			name = TaskDock;
+			productName = TaskDock;
+			productReference = 418F54CAA55FC5E7BF37AA01;
+			productType = "com.apple.product-type.application";
+		};
+		AAF6422D83A015DBF202257D /* TaskDockWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 60FA1E0C0BB1019797760CAF;
+			buildPhases = (FB295DE08C9B73996C936DC9, E2B2647009440713EA323779, 7A9B79EE495E8657FEDF6F1F, );
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (B80504B7CA360229697AF523, 7A177BEA954712067AB98B83, );
+			name = TaskDockWidgets;
+			productName = TaskDockWidgets;
+			productReference = F2B2619832F55E8EB0B8C62F;
+			productType = "com.apple.product-type.app-extension";
+		};
+		C3769DB3E0FDCF115F76F98F /* TaskDockTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9AED50015C4A1DAD61C14999;
+			buildPhases = (886CC84D1EB4042422228555, 6F51E0AA9A83278F5D9084C9, 533B01FE09D1A1C55D63E089, );
+			buildRules = ();
+			dependencies = (A4D7CECE1C3BBFD2C200F16C, );
+			fileSystemSynchronizedGroups = (CBAD17DEF34464766D64F5CB, );
+			name = TaskDockTests;
+			productName = TaskDockTests;
+			productReference = EB7D6CCAF0B8C6494D0FBEAC;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		F035B8DB8ABAC0B522AA261C /* TaskDockUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 26A073F16641F69154BE5734;
+			buildPhases = (6C0011A35F3951E1345EBE97, 72905A40A3F9CA05CF2830F3, 30F25B84DE0583162ABF1A44, );
+			buildRules = ();
+			dependencies = (71AFE1BF1D82AD640CC4DE8F, );
+			fileSystemSynchronizedGroups = (AC407790913B720EA552C04B, );
+			name = TaskDockUITests;
+			productName = TaskDockUITests;
+			productReference = AB38A62D91BB497DAF9B45A5;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F6F4DA8D93E88A08220E03B7 /* Project */ = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 2700; };
+			buildConfigurationList = AB271FF98378FD9A7626F0E2;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, "zh-Hans", );
+			mainGroup = 62BCE9422FF2D14F69AB80A1;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = FE0A091FDBFB3E9C31B7A1BD;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (874E7FD7A39CF1D6319F589D, AAF6422D83A015DBF202257D, C3769DB3E0FDCF115F76F98F, F035B8DB8ABAC0B522AA261C, );
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		11BE046B9DC8E5562F4C167E /* TaskDock Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (9C3EADA948DA9796962B30ED, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7A9B79EE495E8657FEDF6F1F /* TaskDockWidgets Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (6BE52CCCA83728C1230AE665, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		533B01FE09D1A1C55D63E089 /* TaskDockTests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		30F25B84DE0583162ABF1A44 /* TaskDockUITests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E566DE2A297E60E1F46063B9 /* TaskDock Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FB295DE08C9B73996C936DC9 /* TaskDockWidgets Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		886CC84D1EB4042422228555 /* TaskDockTests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6C0011A35F3951E1345EBE97 /* TaskDockUITests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A3770F94C14609765A9E0B40 /* TaskDock dependency */ = {
+			isa = PBXTargetDependency;
+			target = AAF6422D83A015DBF202257D;
+			targetProxy = 395C48A899097B6FA064EC1B;
+		};
+		A4D7CECE1C3BBFD2C200F16C /* TaskDockTests dependency */ = {
+			isa = PBXTargetDependency;
+			target = 874E7FD7A39CF1D6319F589D;
+			targetProxy = AB47B4B769AE6C6EAD8971FD;
+		};
+		71AFE1BF1D82AD640CC4DE8F /* TaskDockUITests dependency */ = {
+			isa = PBXTargetDependency;
+			target = 874E7FD7A39CF1D6319F589D;
+			targetProxy = B0E3243505CD20F92362763B;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		40609A412964FFB79DAE9C3A /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 3BC782779253E851D0E22CC5;
+			buildSettings = {
+				ENABLE_TESTABILITY = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+			};
+			name = Debug;
+		};
+		24B7DFA423B1C8A2130AE03E /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 3BC782779253E851D0E22CC5;
+			buildSettings = {
+				SWIFT_COMPILATION_MODE = wholemodule;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+			};
+			name = Release;
+		};
+		563E59E112965A347028596B /* TaskDock Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BB650AB7C47247BFC11B39EB;
+			buildSettings = {};
+			name = Debug;
+		};
+		B3C6FF391E59BA8E6D60E723 /* TaskDock Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BB650AB7C47247BFC11B39EB;
+			buildSettings = {};
+			name = Release;
+		};
+		212519FBD35B2483BE636F75 /* TaskDockWidgets Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = C4246A15E795414BD6FE143D;
+			buildSettings = {};
+			name = Debug;
+		};
+		7D57829AB537F5BE874E3BCF /* TaskDockWidgets Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = C4246A15E795414BD6FE143D;
+			buildSettings = {};
+			name = Release;
+		};
+		538A4EFA55B3CEA750291053 /* TaskDockTests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TASKDOCK_BUNDLE).tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/TaskDock.app/TaskDock";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				INFOPLIST_FILE = Config/TaskDockTests-Info.plist;
+			};
+			name = Debug;
+		};
+		747B14ACF8FCE0A40DEBEAC0 /* TaskDockTests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TASKDOCK_BUNDLE).tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/TaskDock.app/TaskDock";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				INFOPLIST_FILE = Config/TaskDockTests-Info.plist;
+			};
+			name = Release;
+		};
+		CB951B9E28AD42CA942C45C9 /* TaskDockUITests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TASKDOCK_BUNDLE).uitests";
+				TEST_TARGET_NAME = TaskDock;
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Debug;
+		};
+		797DE956A1881F7E57C77485 /* TaskDockUITests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TASKDOCK_BUNDLE).uitests";
+				TEST_TARGET_NAME = TaskDock;
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AB271FF98378FD9A7626F0E2 /* Project configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (40609A412964FFB79DAE9C3A, 24B7DFA423B1C8A2130AE03E, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		998C87FAA7A5450AED54646F /* TaskDock configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (563E59E112965A347028596B, B3C6FF391E59BA8E6D60E723, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		60FA1E0C0BB1019797760CAF /* TaskDockWidgets configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (212519FBD35B2483BE636F75, 7D57829AB537F5BE874E3BCF, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9AED50015C4A1DAD61C14999 /* TaskDockTests configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (538A4EFA55B3CEA750291053, 747B14ACF8FCE0A40DEBEAC0, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		26A073F16641F69154BE5734 /* TaskDockUITests configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (CB951B9E28AD42CA942C45C9, 797DE956A1881F7E57C77485, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = F6F4DA8D93E88A08220E03B7;
+}

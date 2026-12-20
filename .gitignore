@@ -20,3 +20,13 @@ archive/desktop-client/**/release/
 *.jks
 apps/mobile/android/signing/*.properties
 apps/mobile/android/signing/*.secret
+
+dist-ios/
+ios/.build/
+ios/.swiftpm/
+ios/**/xcuserdata/
+ios/Config/Local.xcconfig
+ios/Config/Version.xcconfig
+ios/TaskDock/Assets.xcassets/
+ios/TaskDockTests/TaskDockHub.json
+scripts/ios/__pycache__/
