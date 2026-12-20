@@ -17,7 +17,7 @@ mkdir "$work/Payload"
 ditto "$work/TaskDock.xcarchive/Products/Applications/TaskDock.app" "$app"
 test -x "$app/TaskDock"
 test -x "$app/PlugIns/TaskDockWidgets.appex/TaskDockWidgets"
-ipa="$PWD/dist-ios/TaskDock-${version}-ios-unsigned.ipa"
+ipa="$PWD/dist-ios/taskdock-ios-v${version}.ipa"
 (cd "$work" && ditto -c -k --norsrc --keepParent Payload "$ipa")
 python3 scripts/ios/verify.py "$ipa"
 (cd dist-ios && shasum -a 256 -c "$(basename "$ipa").sha256")

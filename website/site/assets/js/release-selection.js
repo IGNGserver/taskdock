@@ -38,12 +38,19 @@ export function selectLatestRelease(releases) {
           Number.isNaN(Date.parse(release.published_at))
         )
           return null;
-        const expectedName = `TaskDock-${parsed.version}-android.apk`;
+        const expectedNames = [
+          `taskdock-android-v${parsed.version}.apk`,
+          `TaskDock-${parsed.version}-android.apk`,
+        ];
         const apk = Array.isArray(release.assets)
-          ? release.assets.find(
-              (asset) =>
-                asset?.name === expectedName && asset.state === 'uploaded' && asset.size > 0,
-            )
+          ? expectedNames
+              .map((name) =>
+                release.assets.find(
+                  (asset) =>
+                    asset?.name === name && asset.state === 'uploaded' && asset.size > 0,
+                ),
+              )
+              .find(Boolean) || null
           : null;
         if (!apk) return null;
         return {
