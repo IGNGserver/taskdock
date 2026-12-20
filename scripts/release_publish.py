@@ -364,6 +364,7 @@ class ReleasePublisher:
         release_type: str,
         changes: str,
         apk_content: bytes,
+        ipa_content: bytes,
         image_digest: str,
     ):
         self.github = github
@@ -374,30 +375,61 @@ class ReleasePublisher:
         self.release_type = release_type
         self.changes = changes
         self.apk_content = apk_content
+        self.ipa_content = ipa_content
         self.image_digest = image_digest
         self.tag = release_tag(version)
         self.asset_name = f'TaskDock-{version}-android.apk'
+        self.ipa_asset_name = f'TaskDock-{version}-ios-unsigned.ipa'
+        self.expected_assets: dict[str, tuple[bytes, int, str]] = {
+            self.asset_name: (apk_content, len(apk_content), sha256_bytes(apk_content)),
+            self.ipa_asset_name: (ipa_content, len(ipa_content), sha256_bytes(ipa_content)),
+        }
         self.expected_prerelease = release_type == 'prerelease'
         self.body = release_body(changes, version)
-        self.local_apk_digest = sha256_bytes(apk_content)
-        self.local_apk_size = len(apk_content)
+        self.local_apk_digest = self.expected_assets[self.asset_name][2]
+        self.local_apk_size = self.expected_assets[self.asset_name][1]
 
     def _verify_asset(self, asset: dict) -> None:
-        if asset.get('name') != self.asset_name:
+        name = str(asset.get('name'))
+        expected = self.expected_assets.get(name)
+        if expected is None:
             raise PublishError(f'existing asset name mismatch: {asset.get("name")!r}')
+        _, expected_size, expected_digest = expected
         if asset.get('state') != 'uploaded':
             raise PublishError(
-                f'asset {self.asset_name} is not uploaded (state={asset.get("state")!r})'
+                f'asset {name} is not uploaded (state={asset.get("state")!r})'
             )
-        if asset.get('size') != self.local_apk_size:
+        if asset.get('size') != expected_size:
             raise PublishError(
-                f'asset {self.asset_name} size {asset.get("size")} != local size {self.local_apk_size}'
+                f'asset {name} size {asset.get("size")} != local size {expected_size}'
             )
         asset_digest = asset.get('digest')
-        if asset_digest and asset_digest.lower() != self.local_apk_digest:
+        if asset_digest and asset_digest.lower() != expected_digest:
             raise PublishError(
-                f'asset {self.asset_name} digest {asset_digest} != local {self.local_apk_digest}'
+                f'asset {name} digest {asset_digest} != local {expected_digest}'
             )
+
+    def _verify_release_assets(self, release: dict, *, context: str) -> None:
+        assets = release.get('assets', [])
+        expected_names = set(self.expected_assets)
+        unexpected = [asset for asset in assets if asset.get('name') not in expected_names]
+        if unexpected:
+            raise PublishError(
+                f'{context} contains unexpected assets: '
+                + ', '.join(str(asset.get('name')) for asset in unexpected)
+            )
+        if len(assets) != len(self.expected_assets):
+            raise PublishError(
+                f'{context} must contain only '
+                + ', '.join(sorted(expected_names))
+            )
+        for name in self.expected_assets:
+            matching = [asset for asset in assets if asset.get('name') == name]
+            if len(matching) != 1:
+                raise PublishError(
+                    f'{context} does not have exactly one {name}'
+                )
+            self._verify_asset(matching[0])
 
     def _find_release(self) -> dict | None:
         matches = [
@@ -444,50 +476,49 @@ class ReleasePublisher:
 
     def _ensure_asset(self, release_id: int) -> bool:
         release = self.github.get_release(release_id)
+        expected_names = set(self.expected_assets)
         unexpected = [
             asset
             for asset in release.get('assets', [])
-            if asset.get('name') != self.asset_name
+            if asset.get('name') not in expected_names
         ]
         if unexpected:
             raise PublishError(
                 'release contains unexpected assets: '
                 + ', '.join(str(asset.get('name')) for asset in unexpected)
             )
-        matching = [
-            asset
-            for asset in release.get('assets', [])
-            if asset.get('name') == self.asset_name
-        ]
-        if len(matching) > 1:
-            raise PublishError(f'multiple assets named {self.asset_name} exist')
-        if matching:
-            asset = matching[0]
-            if asset.get('state') == 'uploaded':
-                self._verify_asset(asset)
-                return False
-            # An interrupted upload can leave a non-uploaded asset behind; it is
-            # not a published immutable asset, so remove it before retrying.
-            self.github.delete_asset(int(asset['id']))
-        uploaded = self.github.upload_asset(release_id, self.asset_name, self.apk_content)
-        if not isinstance(uploaded, dict) or uploaded.get('name') != self.asset_name:
-            raise PublishError('uploaded asset name mismatch')
+        uploaded_any = False
+        for name, (content, _, _) in self.expected_assets.items():
+            matching = [
+                asset
+                for asset in release.get('assets', [])
+                if asset.get('name') == name
+            ]
+            if len(matching) > 1:
+                raise PublishError(f'multiple assets named {name} exist')
+            if matching:
+                asset = matching[0]
+                if asset.get('state') == 'uploaded':
+                    self._verify_asset(asset)
+                    continue
+                # An interrupted upload can leave a non-uploaded asset behind; it is
+                # not a published immutable asset, so remove it before retrying.
+                self.github.delete_asset(int(asset['id']))
+            uploaded = self.github.upload_asset(release_id, name, content)
+            if not isinstance(uploaded, dict) or uploaded.get('name') != name:
+                raise PublishError('uploaded asset name mismatch')
+            uploaded_any = True
         release = self.github.get_release(release_id)
-        matching = [
-            asset
-            for asset in release.get('assets', [])
-            if asset.get('name') == self.asset_name
-        ]
-        if len(matching) != 1:
-            raise PublishError(f'asset {self.asset_name} was not attached exactly once')
-        self._verify_asset(matching[0])
-        return True
+        self._verify_release_assets(release, context='release')
+        return uploaded_any
 
     def run(self) -> PublishResult:
         if not SHA256_DIGEST.fullmatch(self.image_digest):
             raise PublishError(f'invalid image digest: {self.image_digest!r}')
         if not self.apk_content:
             raise PublishError('APK content is empty')
+        if not self.ipa_content:
+            raise PublishError('IPA content is empty')
         if not COMMIT_SHA_PATTERN.fullmatch(self.sha):
             raise PublishError(f'invalid release commit: {self.sha!r}')
         self.registry.verify_source(self.image_digest, self.sha, self.version)
@@ -518,20 +549,7 @@ class ReleasePublisher:
                 raise PublishError('existing release prerelease flag does not match release type')
             if tag_commit != self.sha:
                 raise PublishError(f'published release {self.tag} has no matching Git tag')
-            if len(release.get('assets', [])) != 1:
-                raise PublishError(
-                    f'published release {self.tag} must contain only {self.asset_name}'
-                )
-            matching = [
-                asset
-                for asset in release.get('assets', [])
-                if asset.get('name') == self.asset_name
-            ]
-            if len(matching) != 1:
-                raise PublishError(
-                    f'published release {self.tag} does not have exactly one {self.asset_name}'
-                )
-            self._verify_asset(matching[0])
+            self._verify_release_assets(release, context=f'published release {self.tag}')
         elif release is not None:
             if tag_commit is not None and tag_commit != self.sha:
                 raise PublishError(f'Git tag {self.tag} points to a different commit')
@@ -542,8 +560,8 @@ class ReleasePublisher:
             release, draft_created = self._ensure_draft(release)
             uploaded_asset = self._ensure_asset(int(release['id']))
 
-        # Immutable image version tags become public only after the APK asset
-        # has been verified and before the release becomes visible.
+        # Immutable image version tags become public only after the installer assets
+        # have been verified and before the release becomes visible.
         version_tags_created: list[str] = []
         for tag in version_tags:
             if existing_tags.get(tag) == self.image_digest:
@@ -565,20 +583,7 @@ class ReleasePublisher:
             )
         if bool(release.get('prerelease')) != self.expected_prerelease:
             raise PublishError('published release prerelease flag does not match release type')
-        if len(release.get('assets', [])) != 1:
-            raise PublishError(
-                f'published release must contain only {self.asset_name}'
-            )
-        matching = [
-            asset
-            for asset in release.get('assets', [])
-            if asset.get('name') == self.asset_name
-        ]
-        if len(matching) != 1:
-            raise PublishError(
-                f'published release does not have exactly one {self.asset_name}'
-            )
-        self._verify_asset(matching[0])
+        self._verify_release_assets(release, context='published release')
 
         for tag in version_tags:
             actual = self.registry.manifest_digest(tag)
@@ -633,6 +638,7 @@ def main() -> int:
         username = env.get('GHCR_USERNAME', '').strip()
         image = env.get('REGISTRY_IMAGE', DEFAULT_REGISTRY_IMAGE).strip()
         apk_path = env.get('APK_PATH', '').strip()
+        ipa_path = env.get('IPA_PATH', '').strip()
         image_meta_path = env.get('IMAGE_META_PATH', '').strip()
         version, release_type, changes = validate_release_inputs(
             env.get('RELEASE_VERSION', ''),
@@ -645,14 +651,20 @@ def main() -> int:
             raise PublishError('GITHUB_SHA is required')
         if not token or not username:
             raise PublishError('GH_TOKEN and GHCR_USERNAME are required')
-        if not apk_path or not image_meta_path:
-            raise PublishError('APK_PATH and IMAGE_META_PATH are required')
+        if not apk_path or not ipa_path or not image_meta_path:
+            raise PublishError('APK_PATH, IPA_PATH and IMAGE_META_PATH are required')
         expected_apk = Path(apk_path)
         if expected_apk.name != f'TaskDock-{version}-android.apk':
             raise PublishError(
                 f'APK filename {expected_apk.name!r} does not match release version {version}'
             )
+        expected_ipa = Path(ipa_path)
+        if expected_ipa.name != f'TaskDock-{version}-ios-unsigned.ipa':
+            raise PublishError(
+                f'IPA filename {expected_ipa.name!r} does not match release version {version}'
+            )
         apk_content = expected_apk.read_bytes()
+        ipa_content = expected_ipa.read_bytes()
         image_digest = _load_image_meta(image_meta_path, sha, version)
         github = GitHubReleaseApi(GitHubClient(repository, token))
         registry = RegistryClient(image, username, token)
@@ -665,6 +677,7 @@ def main() -> int:
             release_type=release_type,
             changes=changes,
             apk_content=apk_content,
+            ipa_content=ipa_content,
             image_digest=image_digest,
         ).run()
         print(

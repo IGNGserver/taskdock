@@ -44,7 +44,7 @@ def public_url(url, repository, tag):
 
 
 def installer(name):
-    return name.lower().endswith((".apk", ".exe", ".deb", ".rpm", ".pkg", ".dmg", ".appimage", ".zip"))
+    return name.lower().endswith((".apk", ".ipa", ".exe", ".deb", ".rpm", ".pkg", ".dmg", ".appimage", ".zip"))
 
 
 def build_feed(repository, releases, hash_asset=None, now=None):

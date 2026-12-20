@@ -270,6 +270,51 @@ jobs:
           path: artifacts/TaskDock-${{ inputs.version }}-android.apk
           if-no-files-found: error
 
+  mobile-ios:
+    name: 构建 iOS 未签名安装包
+    needs: validate
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require Xcode 27 and SDK 27
+        run: python3 scripts/ios/simulator.py --preflight
+      - name: 设置 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.18.0
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+          cache: pnpm
+      - name: 准备版本、图标并校验 iOS 工程
+        env:
+          TASKDOCK_IOS_VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/ios/prepare-version.mjs
+          python3 scripts/ios/verify.py
+          plutil -lint -- ios/TaskDock.xcodeproj/project.pbxproj ios/Config/*.{plist,entitlements,xcprivacy}
+          find ios/TaskDock ios/TaskDockShared -name '*.strings' -exec plutil -lint -- {} +
+      - name: 构建并校验未签名 iOS IPA
+        run: bash scripts/ios/build-ios.sh
+      - name: 清理 sidecar 校验文件（仅保留 IPA）
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          rm -f dist-ios/*.sha256 dist-ios/*.json
+          test -f "dist-ios/TaskDock-${RELEASE_VERSION}-ios-unsigned.ipa"
+      - name: 上传未签名 iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskdock-ios-unsigned
+          path: dist-ios/TaskDock-${{ inputs.version }}-ios-unsigned.ipa
+          if-no-files-found: error
+
   docker:
     name: 构建并暂存 Docker 镜像
     needs: validate
@@ -353,6 +398,7 @@ jobs:
     needs:
       - validate
       - mobile-android
+      - mobile-ios
       - docker
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -366,6 +412,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: taskdock-android
+          path: release-assets
+          merge-multiple: true
+      - name: 下载未签名 iOS IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: taskdock-ios-unsigned
           path: release-assets
           merge-multiple: true
       - name: 下载镜像摘要元数据
@@ -383,10 +435,11 @@ jobs:
           RELEASE_TYPE: ${{ inputs.release_type }}
           RELEASE_CHANGES: ${{ inputs.changes }}
           APK_PATH: release-assets/TaskDock-${{ inputs.version }}-android.apk
+          IPA_PATH: release-assets/TaskDock-${{ inputs.version }}-ios-unsigned.ipa
           IMAGE_META_PATH: image-meta/image-meta.json
         run: python3 scripts/release_publish.py
 
-# 发布顺序：质量门禁（复用同源码树证据或完整补测）→ Android 签名 APK 与
-# 镜像按 digest 暂存 → 最终 job 在全部成功后先建草稿 Release 并校验 APK，
+# 发布顺序：质量门禁（复用同源码树证据或完整补测）→ Android 签名 APK、
+# iOS 未签名 IPA 与镜像按 digest 暂存 → 最终 job 在全部成功后先建草稿 Release 并校验安装包，
 # 再推送不可变镜像版本标签、发布 Release、移动正式版 latest，最后触发官网。
 # 镜像版本标签与 latest 绝不提前公开；失败后重跑最终 job 会校验并续做已完成步骤。

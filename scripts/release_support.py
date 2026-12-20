@@ -317,6 +317,7 @@ def release_body(changes: str, version: str) -> str:
         '```\n'
         '\n## 本次附件\n\n'
         '- 已签名 Android APK\n'
+        '- 未签名 iOS IPA\n'
         '- GitHub 自动提供的 Source code (zip) 和 Source code (tar.gz)\n'
     )
 
