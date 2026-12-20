@@ -282,15 +282,10 @@ jobs:
           persist-credentials: false
       - name: Require Xcode 27 and SDK 27
         run: python3 scripts/ios/simulator.py --preflight
-      - name: 设置 pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.18.0
       - name: 设置 Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24.18.0
-          cache: pnpm
       - name: 准备版本、图标并校验 iOS 工程
         env:
           TASKDOCK_IOS_VERSION: ${{ inputs.version }}
