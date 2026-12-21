@@ -80,6 +80,7 @@ struct TaskRow: View {
                 .buttonStyle(.borderless)
                 .disabled(disabled)
                 .accessibilityIdentifier("task-completion")
+                .designHaptic(.lightImpact, trigger: item.status)
                 .accessibilityLabel(item.status == .done ? Text("Reopen \(item.title)") : Text("Complete \(item.title)"))
             }
             Button(action: open) {
