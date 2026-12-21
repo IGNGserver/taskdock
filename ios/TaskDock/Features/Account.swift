@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ConnectForm: View {
@@ -16,60 +17,125 @@ struct ConnectForm: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Hub address", text: $origin)
+                    ConnectBrandHeader(
+                        title: "TaskDock",
+                        subtitle: "Sync tasks and schedules with your Hub.",
+                        symbol: "checklist"
+                    )
+                }
+                .listRowBackground(Color.clear)
+
+                Section {
+                    TextField("Hub address", text: $origin, prompt: Text("https://hub.example.org"))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .textContentType(.URL)
+                        .designTextFieldStyle()
                         .focused($focused, equals: .origin)
+                        .submitLabel(.next)
                         .onSubmit { probe() }
                         .onChange(of: origin) {
                             destination = nil
-                            password = ""
                             problem = nil
                         }
                     if let destination {
-                        Label(destination, systemImage: "lock.shield")
-                        Text("HTTPS connection verified")
-                    } else {
-                        Button("Check connection", action: probe).disabled(origin.isEmpty)
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: destination)
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                                Text("HTTPS connection verified")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "lock.shield.fill")
+                                .foregroundStyle(.green)
+                        }
                     }
                 } header: { Text("Your TaskDock hub") } footer: {
                     Text("Include any path prefix. Allow local network access if your hub is on your Wi-Fi network.")
                 }
+
                 if let destination {
-                    Section {
+                    Section("Account") {
                         TextField("Username", text: $username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .textContentType(.username)
+                            .designTextFieldStyle()
                             .focused($focused, equals: .username)
+                            .submitLabel(.next)
                             .onSubmit { focused = .password }
-                        SecureField("Password", text: $password)
-                            .textContentType(.password)
-                            .focused($focused, equals: .password)
-                        Button("Connect") { login(destination) }
-                            .disabled(username.isEmpty || password.isEmpty)
+                        SecretField(
+                            title: "Password",
+                            text: $password,
+                            submitLabel: .go,
+                            onSubmit: { login(destination) }
+                        )
+                        .designTextFieldStyle()
+                        .focused($focused, equals: .password)
                     }
                 }
-                if busy { ProgressView() }
+
                 if let message = problem ?? model.problem {
                     Section {
-                        Text(message)
-                        if destination == nil {
-                            Button("Retry", action: probe).disabled(origin.isEmpty)
+                        DesignStatusBanner(message: message, tone: .error)
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            Link("Open System Settings", destination: url)
                         }
                     }
                 }
+
+                Section {
+                    if let destination {
+                        Button {
+                            login(destination)
+                        } label: {
+                            HStack(spacing: 8) {
+                                if busy { ProgressView() }
+                                Text(busy ? "Connecting" : "Connect")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.large)
+                        .designPrimaryAction()
+                        .disabled(busy || username.isEmpty || password.isEmpty)
+                    } else {
+                        Button {
+                            probe()
+                        } label: {
+                            HStack(spacing: 8) {
+                                if busy { ProgressView() }
+                                Text(busy ? "Checking connection" : "Check connection")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.large)
+                        .designPrimaryAction()
+                        .disabled(busy || origin.isEmpty)
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
             }
+            .designFormContainer()
+            .scrollDismissesKeyboard(.interactively)
             .disabled(busy)
             .navigationTitle("TaskDock")
+            .navigationBarTitleDisplayMode(.inline)
             .onAppear { origin = model.identity?.origin ?? "" }
+            .designHaptic(.success, trigger: destination)
+            .designHaptic(.error, trigger: problem)
         }
     }
 
     private func probe() {
         guard !busy, !origin.isEmpty else { return }
+        focused = nil
         busy = true
         problem = nil
         Task {
@@ -82,12 +148,19 @@ struct ConnectForm: View {
     }
 
     private func login(_ address: String) {
+        guard !busy, !username.isEmpty, !password.isEmpty else { return }
+        focused = nil
         busy = true
         problem = nil
+        let secret = password
         Task {
-            defer { busy = false; password = "" }
-            do { try await model.login(origin: address, username: username, password: password) }
-            catch { problem = error.localizedDescription }
+            defer { busy = false }
+            do {
+                try await model.login(origin: address, username: username, password: secret)
+                password = ""
+            } catch {
+                problem = error.localizedDescription
+            }
         }
     }
 }
@@ -152,9 +225,10 @@ struct SettingsForm: View {
                 if let identity = model.identity {
                     LabeledContent("Hub", value: identity.origin)
                     LabeledContent("Account", value: identity.username)
-                    LabeledContent("Device", value: identity.deviceID)
                 }
-                if let problem = model.problem { Text(problem) }
+                if let problem = model.problem {
+                    DesignStatusBanner(message: problem, tone: .error)
+                }
                 NavigationLink("Sync") { SyncView() }
                 NavigationLink("Devices") { DeviceList() }
                 RecoveryExport()
@@ -165,10 +239,20 @@ struct SettingsForm: View {
             Section("About") {
                 let version = Bundle.main.object(forInfoDictionaryKey: "TaskDockVersion") as? String ?? "—"
                 LabeledContent("Version", value: version)
-                LabeledContent("Protocol", value: "v2")
-                LabeledContent("Minimum version", value: model.minimumVersion)
                 if let url = URL(string: "https://github.com/IGNGserver/taskdock/releases") {
                     Link("Check for compatible builds", destination: url)
+                }
+                NavigationLink("Diagnostics") {
+                    Form {
+                        Section("Connection") {
+                            if let identity = model.identity {
+                                LabeledContent("Device ID", value: identity.deviceID)
+                            }
+                            LabeledContent("Protocol", value: "v2")
+                            LabeledContent("Minimum version", value: model.minimumVersion)
+                        }
+                    }
+                    .navigationTitle("Diagnostics")
                 }
             }
         }
@@ -233,10 +317,7 @@ struct SettingsForm: View {
                 Text("Light").tag("light")
                 Text("Dark").tag("dark")
             }
-            Picker("Accent", selection: preference(\.accent)) {
-                Text("System").tag("system")
-                Text("Green").tag("green")
-            }
+            DesignExperienceControls(accentSelection: preference(\.accent))
             Toggle("Collapse completed tasks", isOn: preference(\.collapseDone))
             ReminderSettings()
         }
@@ -258,7 +339,7 @@ struct SettingsForm: View {
                 }
             }
         } header: { Text("Widgets") } footer: {
-            Text("Anyone who can see a widget may see these details. Actions require a supported iOS 27 installation.")
+            Text("Anyone who can see a widget may see these details. Interactive widget actions require a supported system installation.")
         }
     }
 }
