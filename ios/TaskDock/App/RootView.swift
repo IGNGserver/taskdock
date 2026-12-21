@@ -18,7 +18,7 @@ struct TaskDockRootView: View {
         }
         .onOpenURL { pendingURL = $0 }
         .preferredColorScheme(colorScheme)
-        .tint(model.workspace.preferences.accent == "green" ? Color.green : nil)
+        .designEnvironment(defaultAccent: .green, overrideAccentRaw: model.workspace.preferences.accent)
     }
 
     private var colorScheme: ColorScheme? {
