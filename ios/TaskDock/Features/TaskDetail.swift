@@ -11,6 +11,7 @@ struct TaskDetail: View {
     @State private var failed = false
     @State private var confirmingDelete: WorkItem?
     @State private var discarding = false
+    @State private var savedCount = 0
     private var key: String { "task/" + id }
     private var current: WorkItem? { model.workspace.task(id) }
     private var note: WorkItem? { model.workspace.note(for: id) }
@@ -86,6 +87,7 @@ struct TaskDetail: View {
             if ready { desk.persist(draft.changed ? draft : nil, key: key, model: model) }
         }
         .onDisappear { desk.flush(model) }
+        .designHaptic(.success, trigger: savedCount)
     }
 
     private func snapshot(_ item: WorkItem) -> EditorDraft {
@@ -196,6 +198,7 @@ struct TaskDetail: View {
             try await model.apply(edits)
             draft.saved(submitted)
             desk.persist(draft.changed ? draft : nil, key: key, model: model, now: true)
+            savedCount += 1
             desk.didSave()
         }
     }

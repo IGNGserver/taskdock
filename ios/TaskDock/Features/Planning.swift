@@ -13,7 +13,7 @@ struct Plan: View {
             Text("Calendar").tag(false)
             Text("Events").tag(true)
         }
-        .pickerStyle(.segmented)
+        .designChoicePicker(accessibilitySize: size.isAccessibilitySize)
         if desk.route.showingEvents {
             Events()
         } else {
