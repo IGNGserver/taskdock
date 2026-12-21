@@ -255,3 +255,25 @@
 "Workflows" = "工作流";
 "Workspace" = "工作区";
 "Your TaskDock hub" = "TaskDock 中心";
+
+"Sync tasks and schedules with your Hub." = "与你的中枢同步任务、日程与工作流。";
+"Connecting" = "正在连接";
+"Checking connection" = "正在检测连接";
+"Open System Settings" = "打开系统设置";
+"Blue" = "蓝色";
+"Purple" = "紫色";
+"Teal" = "青色";
+"Orange" = "橙色";
+"Rose" = "玫瑰红";
+"Motion" = "动态效果";
+"Reduced" = "减弱";
+"Full" = "完整";
+"Haptics" = "触觉反馈";
+"Off" = "关闭";
+"Standard" = "标准";
+"Enhanced" = "增强";
+"Show password" = "显示密码";
+"Hide password" = "隐藏密码";
+"Diagnostics" = "诊断信息";
+"Device ID" = "设备标识";
+"Anyone who can see a widget may see these details. Interactive widget actions require a supported system installation." = "能看到小组件的人可能会看到这些内容。交互式操作需要受支持的系统安装。";

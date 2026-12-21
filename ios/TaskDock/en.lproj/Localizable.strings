@@ -255,3 +255,25 @@
 "Workflows" = "Workflows";
 "Workspace" = "Workspace";
 "Your TaskDock hub" = "Your TaskDock hub";
+
+"Sync tasks and schedules with your Hub." = "Sync tasks and schedules with your Hub.";
+"Connecting" = "Connecting";
+"Checking connection" = "Checking connection";
+"Open System Settings" = "Open System Settings";
+"Blue" = "Blue";
+"Purple" = "Purple";
+"Teal" = "Teal";
+"Orange" = "Orange";
+"Rose" = "Rose";
+"Motion" = "Motion";
+"Reduced" = "Reduced";
+"Full" = "Full";
+"Haptics" = "Haptics";
+"Off" = "Off";
+"Standard" = "Standard";
+"Enhanced" = "Enhanced";
+"Show password" = "Show password";
+"Hide password" = "Hide password";
+"Diagnostics" = "Diagnostics";
+"Device ID" = "Device ID";
+"Anyone who can see a widget may see these details. Interactive widget actions require a supported system installation." = "Anyone who can see a widget may see these details. Interactive widget actions require a supported system installation.";
