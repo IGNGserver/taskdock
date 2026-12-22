@@ -5,17 +5,23 @@ import SwiftUI
 struct TaskDockApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var model = AppModel.shared
+    @State private var updater = Updater()
     nonisolated private static let refreshID = (Bundle.main.bundleIdentifier ?? "") + ".refresh"
 
     init() { registerCompletion() }
 
     var body: some Scene {
         WindowGroup(for: String.self) { $taskID in
-            TaskDockRootView(initialTaskID: taskID).environment(model)
+            TaskDockRootView(initialTaskID: taskID)
+                .environment(model)
+                .environment(updater)
         }
         .commands { TaskDockCommands(model: model) }
         .onChange(of: phase, initial: true) { _, next in
             model.setForeground(next == .active)
+            if next == .active {
+                Task { await updater.check(manual: false) }
+            }
             if next == .background && model.signedIn { Self.schedule() }
         }
         .backgroundTask(.appRefresh(Self.refreshID)) {

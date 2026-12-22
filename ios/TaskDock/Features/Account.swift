@@ -121,6 +121,10 @@ struct ConnectForm: View {
                 }
                 .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                 .listRowBackground(Color.clear)
+
+                Section("Updates") {
+                    UpdateCard()
+                }
             }
             .designFormContainer()
             .scrollDismissesKeyboard(.interactively)
@@ -236,6 +240,9 @@ struct SettingsForm: View {
             }
             workspaceSettings
             deviceSettings
+            Section("Updates") {
+                UpdateCard()
+            }
             Section("About") {
                 let version = Bundle.main.object(forInfoDictionaryKey: "TaskDockVersion") as? String ?? "—"
                 LabeledContent("Version", value: version)

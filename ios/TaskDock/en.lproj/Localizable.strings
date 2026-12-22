@@ -277,3 +277,17 @@
 "Diagnostics" = "Diagnostics";
 "Device ID" = "Device ID";
 "Anyone who can see a widget may see these details. Interactive widget actions require a supported system installation." = "Anyone who can see a widget may see these details. Interactive widget actions require a supported system installation.";
+"Channel" = "Channel";
+"Check" = "Check";
+"Current version" = "Current version";
+"Download %@" = "Download %@";
+"Download verified" = "Download verified";
+"Not checked" = "Not checked";
+"Retry later" = "Retry later";
+"Share IPA" = "Share IPA";
+"Stable" = "Stable";
+"Up to date" = "Up to date";
+"Update available" = "Update available";
+"Update check failed (HTTP %lld)." = "Update check failed (HTTP %lld).";
+"Update information is invalid." = "Update information is invalid.";
+"Updates" = "Updates";
