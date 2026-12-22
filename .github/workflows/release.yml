@@ -34,7 +34,7 @@ jobs:
   validate:
     name: 发布前检查
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read
