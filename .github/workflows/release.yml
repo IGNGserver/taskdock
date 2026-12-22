@@ -270,9 +270,10 @@ jobs:
           path: artifacts/taskdock-android-v${{ inputs.version }}.apk
           if-no-files-found: error
 
-  mobile-ios:
-    name: 构建 iOS 未签名安装包
+  mobile-ios-official:
+    name: 构建 iOS 未签名安装包 (official)
     needs: validate
+    if: ${{ vars.FORCE_SELF_HOSTED_IOS != 'true' }}
     runs-on: xcode-27
     timeout-minutes: 35
     steps:
@@ -309,6 +310,76 @@ jobs:
           name: taskdock-ios
           path: dist-ios/taskdock-ios-v${{ inputs.version }}.ipa
           if-no-files-found: error
+
+  mobile-ios-self-hosted:
+    name: 构建 iOS 未签名安装包 (self-hosted macos26-dev fallback)
+    needs: [validate, mobile-ios-official]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' && (vars.FORCE_SELF_HOSTED_IOS == 'true' || (needs.mobile-ios-official.result != 'success' && needs.mobile-ios-official.result != 'skipped')) }}
+    runs-on: [self-hosted, macOS, X64, ios27-sdk]
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode-26.6-iOS27.app/Contents/Developer
+      TOOLCHAINS: org.swift.644202612011a
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify patched Xcode and iOS 27 SDK
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR" || { echo "Patched Xcode with iOS 27 SDK required"; exit 1; }
+          xcodebuild -version
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iphoneos SDK: ${sdk_version}"
+          [[ "$sdk_version" == 27.* ]] || { echo "Expected iOS 27.x SDK, got ${sdk_version}"; exit 1; }
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+      - name: 准备版本、图标并校验 iOS 工程
+        env:
+          TASKDOCK_IOS_VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/ios/prepare-version.mjs
+          python3 scripts/ios/verify.py
+          plutil -lint -- ios/TaskDock.xcodeproj/project.pbxproj ios/Config/*.{plist,entitlements,xcprivacy}
+          find ios/TaskDock ios/TaskDockShared -name '*.strings' -exec plutil -lint -- {} +
+      - name: 构建并校验未签名 iOS IPA
+        run: bash scripts/ios/build-ios.sh
+      - name: 清理 sidecar 校验文件（仅保留 IPA）
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          rm -f dist-ios/*.sha256 dist-ios/*.json
+          test -f "dist-ios/taskdock-ios-v${RELEASE_VERSION}.ipa"
+      - name: 上传未签名 iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskdock-ios
+          path: dist-ios/taskdock-ios-v${{ inputs.version }}.ipa
+          overwrite: true
+          if-no-files-found: error
+
+  mobile-ios:
+    name: iOS 未签名安装包 gate
+    needs: [validate, mobile-ios-official, mobile-ios-self-hosted]
+    if: always() && needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require official or self-hosted iOS job to succeed
+        env:
+          OFFICIAL: ${{ needs.mobile-ios-official.result }}
+          SELF_HOSTED: ${{ needs.mobile-ios-self-hosted.result }}
+        run: |
+          if [[ "$OFFICIAL" == "success" || "$SELF_HOSTED" == "success" ]]; then
+            echo "iOS release build passed (official=$OFFICIAL, self_hosted=$SELF_HOSTED)"
+            exit 0
+          fi
+          echo "iOS release build failed (official=$OFFICIAL, self_hosted=$SELF_HOSTED)" >&2
+          exit 1
 
   docker:
     name: 构建并暂存 Docker 镜像
