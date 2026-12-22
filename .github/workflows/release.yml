@@ -34,7 +34,7 @@ jobs:
   validate:
     name: 发布前检查
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -275,7 +275,7 @@ jobs:
     needs: validate
     if: ${{ vars.FORCE_SELF_HOSTED_IOS != 'true' }}
     runs-on: xcode-27
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -316,7 +316,7 @@ jobs:
     needs: [validate, mobile-ios-official]
     if: ${{ always() && !cancelled() && needs.validate.result == 'success' && (vars.FORCE_SELF_HOSTED_IOS == 'true' || (needs.mobile-ios-official.result != 'success' && needs.mobile-ios-official.result != 'skipped')) }}
     runs-on: [self-hosted, macOS, X64, ios27-sdk]
-    timeout-minutes: 35
+    timeout-minutes: 20
     env:
       DEVELOPER_DIR: /Applications/Xcode-26.6-iOS27.app/Contents/Developer
       TOOLCHAINS: org.swift.644202612011a
