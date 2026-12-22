@@ -466,6 +466,7 @@ jobs:
       - mobile-android
       - mobile-ios
       - docker
+    if: always() && !cancelled() && needs.validate.result == 'success' && needs.mobile-android.result == 'success' && needs.mobile-ios.result == 'success' && needs.docker.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
