@@ -5,6 +5,7 @@ runs:
   using: composite
   steps:
     - name: Prepare Ubuntu package downloads for browser tests
+      if: runner.environment != 'self-hosted'
       shell: bash
       run: |
         sudo python3 - <<'PY'
@@ -37,4 +38,4 @@ runs:
           playwright-${{ runner.os }}-
     - name: Install Playwright browsers
       shell: bash
-      run: pnpm exec playwright install --with-deps chromium firefox webkit
+      run: pnpm exec playwright install ${{ runner.environment == 'self-hosted' && '' || '--with-deps' }} chromium firefox webkit
