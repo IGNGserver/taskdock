@@ -46,10 +46,12 @@ jobs:
         if: runner.environment != 'self-hosted'
         run: python3 scripts/ios/simulator.py --preflight
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          cache: ${{ runner.environment == 'self-hosted' && '' || 'pnpm' }}
+          cache: ${{ runner.environment != 'self-hosted' && 'pnpm' || '' }}
       - name: Generate app icon and verify project
         run: |
           node scripts/ios/prepare-version.mjs
