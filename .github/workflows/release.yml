@@ -21,6 +21,7 @@ on:
         type: string
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -31,9 +32,58 @@ env:
   REGISTRY_IMAGE: ghcr.io/igngserver/taskdock
 
 jobs:
+  linux-route:
+    name: Route Linux runner
+    runs-on: ${{ fromJSON((vars.FORCE_SELF_HOSTED_LINUX == 'true' && vars.PVE1_LINUX_OFFLINE != 'true' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && '["self-hosted","Linux","X64","pve1-linux"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Pick official or pve1-linux runner
+        id: pick
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_RUNNER: ubuntu-latest
+          FORCE_SELF_HOSTED: ${{ vars.FORCE_SELF_HOSTED_LINUX }}
+          PVE1_OFFLINE: ${{ vars.PVE1_LINUX_OFFLINE }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        run: |
+          set -euo pipefail
+          OFFICIAL="\"${BASE_RUNNER}\""
+          SELF='["self-hosted","Linux","X64","pve1-linux"]'
+          if [[ "$IS_FORK_PR" == "true" || "$PVE1_OFFLINE" == "true" ]]; then
+            echo "runner=$OFFICIAL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$FORCE_SELF_HOSTED" == "true" ]]; then
+            echo "runner=$SELF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pick="$OFFICIAL"
+          if command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+            qwait=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+              --jq '.jobs[] | select(.name=="Route Linux runner" and .started_at != null and .created_at != null) | (((.started_at | fromdateiso8601) - (.created_at | fromdateiso8601)))' 2>/dev/null | head -n 1 || echo 0)
+            queued=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=queued&per_page=10" --jq '.total_count' 2>/dev/null || echo 0)
+            inprog=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=10" --jq '.total_count' 2>/dev/null || echo 0)
+            [[ "$qwait" =~ ^[0-9]+$ ]] || qwait=0
+            [[ "$queued" =~ ^[0-9]+$ ]] || queued=0
+            [[ "$inprog" =~ ^[0-9]+$ ]] || inprog=0
+            echo "probe: qwait=${qwait}s queued=${queued} in_progress=${inprog}"
+            if [[ "$qwait" -ge 15 || "$queued" -gt 0 || "$inprog" -ge 10 ]]; then
+              pick="$SELF"
+            fi
+          fi
+          echo "selected=$pick"
+          echo "runner=$pick" >> "$GITHUB_OUTPUT"
+
   validate:
     name: 发布前检查
-    runs-on: ubuntu-latest
+    needs: [linux-route]
+    runs-on: ${{ fromJSON(needs.linux-route.outputs.runner) }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -197,8 +247,8 @@ jobs:
 
   mobile-android:
     name: 构建 Android 安装包
-    needs: validate
-    runs-on: ubuntu-latest
+    needs: [linux-route, validate]
+    runs-on: ${{ fromJSON(needs.linux-route.outputs.runner) }}
     timeout-minutes: 30
     steps:
       - name: 检出代码
@@ -273,14 +323,25 @@ jobs:
   mobile-ios-official:
     name: 构建 iOS 未签名安装包 (official)
     needs: validate
-    runs-on: xcode-27
+    runs-on: ${{ fromJSON((vars.FORCE_OFFICIAL_MACOS == 'true' || vars.PVE1_MACOS_OFFLINE == 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && '"macos-26"' || '["self-hosted","macOS","X64","pve1-macos26","ios27-sdk"]') }}
     timeout-minutes: 20
     steps:
+      - name: Configure self-hosted Xcode 26.6 + iOS 27.0 SDK
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /usr/local/etc/xcode-ios27-env.sh
+          printf 'DEVELOPER_DIR=%s\nTOOLCHAINS=%s\n' "$DEVELOPER_DIR" "$TOOLCHAINS" >> "$GITHUB_ENV"
+          printf '%s\n/usr/local/opt/node@24/bin\n/usr/local/bin\n' "$DEVELOPER_DIR/usr/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
       - name: 检出代码
         uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Require Xcode 27 and SDK 27
+        if: runner.environment != 'self-hosted'
         run: python3 scripts/ios/simulator.py --preflight
       - name: 设置 Node.js
         uses: actions/setup-node@v4
@@ -295,6 +356,8 @@ jobs:
           plutil -lint -- ios/TaskDock.xcodeproj/project.pbxproj ios/Config/*.{plist,entitlements,xcprivacy}
           find ios/TaskDock ios/TaskDockShared -name '*.strings' -exec plutil -lint -- {} +
       - name: 构建并校验未签名 iOS IPA
+        env:
+          SDKROOT: ${{ runner.environment == 'self-hosted' && 'iphoneos27.0' || '' }}
         run: bash scripts/ios/build-ios.sh
       - name: 清理 sidecar 校验文件（仅保留 IPA）
         env:
@@ -312,9 +375,9 @@ jobs:
 
   mobile-ios:
     name: iOS 未签名安装包 gate
-    needs: [validate, mobile-ios-official]
+    needs: [linux-route, validate, mobile-ios-official]
     if: always() && needs.validate.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.linux-route.outputs.runner) }}
     timeout-minutes: 5
     steps:
       - name: Require official iOS job to succeed
@@ -330,8 +393,8 @@ jobs:
 
   docker:
     name: 构建并暂存 Docker 镜像
-    needs: validate
-    runs-on: ubuntu-latest
+    needs: [linux-route, validate]
+    runs-on: ${{ fromJSON(needs.linux-route.outputs.runner) }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -414,7 +477,8 @@ jobs:
       - mobile-ios
       - docker
     if: always() && !cancelled() && needs.validate.result == 'success' && needs.mobile-android.result == 'success' && needs.mobile-ios.result == 'success' && needs.docker.result == 'success'
-    runs-on: ubuntu-latest
+    needs: [linux-route]
+    runs-on: ${{ fromJSON(needs.linux-route.outputs.runner) }}
     timeout-minutes: 15
     permissions:
       contents: write

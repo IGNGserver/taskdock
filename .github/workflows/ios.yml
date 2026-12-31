@@ -26,19 +26,30 @@ concurrency:
 jobs:
   ios_official:
     name: iOS 27 tests and unsigned IPA (official)
-    runs-on: xcode-27
+    runs-on: ${{ fromJSON((vars.FORCE_OFFICIAL_MACOS == 'true' || vars.PVE1_MACOS_OFFLINE == 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && '"macos-26"' || '["self-hosted","macOS","X64","pve1-macos26","ios27-sdk"]') }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Configure self-hosted Xcode 26.6 + iOS 27.0 SDK
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /usr/local/etc/xcode-ios27-env.sh
+          printf 'DEVELOPER_DIR=%s\nTOOLCHAINS=%s\n' "$DEVELOPER_DIR" "$TOOLCHAINS" >> "$GITHUB_ENV"
+          printf '%s\n/usr/local/opt/node@24/bin\n/usr/local/bin\n' "$DEVELOPER_DIR/usr/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
       - name: Require Xcode 27, SDK 27 and both simulators
+        if: runner.environment != 'self-hosted'
         run: python3 scripts/ios/simulator.py --preflight
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          cache: pnpm
+          cache: ${{ runner.environment == 'self-hosted' && '' || 'pnpm' }}
       - name: Generate app icon and verify project
         run: |
           node scripts/ios/prepare-version.mjs
@@ -50,8 +61,11 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter '@devtodo/api^...' build
       - name: Run unit and UI tests on iPhone and iPad
+        if: runner.environment != 'self-hosted'
         run: python3 scripts/ios/simulator.py
       - name: Archive and inspect generic iOS Release
+        env:
+          SDKROOT: ${{ runner.environment == 'self-hosted' && 'iphoneos27.0' || '' }}
         run: bash scripts/ios/build-ios.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
