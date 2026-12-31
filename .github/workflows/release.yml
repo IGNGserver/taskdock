@@ -133,6 +133,7 @@ jobs:
         uses: pnpm/action-setup@v4
         with:
           version: 11.18.0
+          dest: ${{ runner.temp }}/setup-pnpm
       - name: 设置 Node.js
         if: success() && steps.preflight.outputs.reuse != 'true'
         uses: actions/setup-node@v4
@@ -257,6 +258,7 @@ jobs:
         uses: pnpm/action-setup@v4
         with:
           version: 11.18.0
+          dest: ${{ runner.temp }}/setup-pnpm
       - name: 设置 Node.js
         uses: actions/setup-node@v4
         with:
